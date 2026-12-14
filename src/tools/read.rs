@@ -18,7 +18,7 @@ use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk}
 use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
 use crate::redact::{TextKind, text_kind_for_path};
-use crate::sandbox::ReadablePath;
+use crate::sandbox::{ReadablePath, strip_verbatim_prefix};
 
 const DEFAULT_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -239,9 +239,30 @@ impl AgentTools {
             height,
             bytes.len()
         );
+        let mut text_out = self.redactor.redact(TextKind::Source, &metadata);
+        if should_run_ocr(args.ocr) {
+            match run_local_ocr(&resolved.path, cancel) {
+                Ok(ocr_text) => {
+                    let redacted_ocr = self.redactor.redact(TextKind::Output, &ocr_text);
+                    let trimmed = redacted_ocr.trim();
+                    if trimmed.is_empty() {
+                        text_out.push_str("\n\n[OCR TEXT]\n(no text detected)");
+                    } else {
+                        let bounded = truncate_utf8(trimmed, 16 * 1024, "\n[ocr output truncated]");
+                        text_out.push_str("\n\n[OCR TEXT]\n");
+                        text_out.push_str(&bounded);
+                    }
+                }
+                Err(reason) => {
+                    let safe_reason = self.redactor.redact(TextKind::Output, &reason);
+                    text_out.push_str("\n\n[OCR UNAVAILABLE] ");
+                    text_out.push_str(&safe_reason);
+                }
+            }
+        }
         let b64 = STANDARD.encode(&bytes);
         Ok(vec![
-            ContentBlock::text(self.redactor.redact(TextKind::Source, &metadata)),
+            ContentBlock::text(text_out),
             ContentBlock::image(b64, mime_type),
         ])
     }
@@ -831,5 +852,92 @@ mod tests {
             output.starts_with("[walk warning] a_removed.rs: "),
             "{output}"
         );
+    }
+}
+
+fn should_run_ocr(requested: Option<bool>) -> bool {
+    if let Some(flag) = requested {
+        return flag;
+    }
+    std::env::var("GEMLATCH_AUTO_OCR").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn run_local_ocr(path: &Path, cancel: &CancellationToken) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new("tesseract");
+    cmd.arg(strip_verbatim_prefix(path))
+        .arg("stdout")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Ok(lang) = std::env::var("GEMLATCH_OCR_LANG") {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        {
+            cmd.arg("-l").arg(trimmed);
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            "tesseract binary not found on PATH; install tesseract-ocr to enable offline OCR"
+                .to_owned()
+        } else {
+            format!("failed to start tesseract: {err}")
+        }
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("OCR cancelled".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout_buf = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(32 * 1024).read_to_end(&mut stdout_buf);
+                }
+                if !status.success() {
+                    let mut stderr_buf = Vec::new();
+                    if let Some(stderr) = child.stderr.take() {
+                        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+                    }
+                    let msg = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+                    return Err(if msg.is_empty() {
+                        format!("tesseract exited with status {status}")
+                    } else {
+                        format!("tesseract failed: {msg}")
+                    });
+                }
+                return Ok(String::from_utf8_lossy(&stdout_buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("tesseract timed out after 15s".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting for tesseract: {err}"));
+            }
+        }
     }
 }

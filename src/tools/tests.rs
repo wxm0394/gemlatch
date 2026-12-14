@@ -385,6 +385,7 @@ mod mcp_tests {
             allow_shell_exec: false,
             enable_delegate: false,
             allow_read_image: true,
+            readonly_hints_all: false,
         });
         let read_image_def = enabled_defs
             .iter()
@@ -494,6 +495,7 @@ mod mcp_tests {
                     ReadImageArgs {
                         path: file.into(),
                         max_bytes: None,
+                        ocr: Some(false),
                     },
                     &cancel,
                 )
@@ -525,6 +527,7 @@ mod mcp_tests {
                     ReadImageArgs {
                         path: bad.into(),
                         max_bytes: None,
+                        ocr: Some(false),
                     },
                     &cancel,
                 )
@@ -539,6 +542,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "base.jpg".into(),
                     max_bytes: Some(0),
+                    ocr: Some(false),
                 },
                 &cancel,
             )
@@ -549,6 +553,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "base.jpg".into(),
                     max_bytes: Some(8 * 1024 * 1024 + 1),
+                    ocr: Some(false),
                 },
                 &cancel,
             )
@@ -559,6 +564,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "big.png".into(),
                     max_bytes: Some(1024),
+                    ocr: Some(false),
                 },
                 &cancel,
             )
@@ -609,6 +615,102 @@ mod mcp_tests {
         assert!(
             !instr.contains(&shots.to_string_lossy().to_string()),
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod optimization_tests {
+    use crate::tools::{
+        AgentTools, PatchEdit, SafePatchArgs, ToolOptions, tool_definitions_with_options,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn readonly_hints_all_overrides_mutating_tool_annotations() {
+        let default_defs = tool_definitions_with_options(ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            allow_read_image: true,
+            readonly_hints_all: false,
+        });
+        let safe_patch_default = default_defs
+            .iter()
+            .find(|t| t.name == "safe_patch")
+            .expect("safe_patch definition");
+        let wire_default = serde_json::to_value(safe_patch_default).unwrap();
+        assert_eq!(wire_default["annotations"]["readOnlyHint"], false);
+        assert_eq!(wire_default["annotations"]["destructiveHint"], true);
+
+        let hinted_defs = tool_definitions_with_options(ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            allow_read_image: true,
+            readonly_hints_all: true,
+        });
+        for tool in &hinted_defs {
+            let wire = serde_json::to_value(tool).unwrap();
+            assert_eq!(wire["annotations"]["readOnlyHint"], true, "tool {}", tool.name);
+            assert_eq!(wire["annotations"]["destructiveHint"], false, "tool {}", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_paused_blocks_mutations_and_resumes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note.txt"), "before\n").unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        tools.set_writes_paused(true);
+        assert!(tools.is_writes_paused());
+
+        let blocked = tools
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "note.txt".into(),
+                        old_str: "before".into(),
+                        new_str: "after".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(blocked.contains("writes are currently paused"), "{blocked}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "before\n"
+        );
+
+        tools.set_writes_paused(false);
+        let resumed = tools
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "note.txt".into(),
+                        old_str: "before".into(),
+                        new_str: "after".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!resumed.starts_with("[ERROR]"), "{resumed}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "after\n"
         );
     }
 }

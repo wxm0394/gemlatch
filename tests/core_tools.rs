@@ -75,6 +75,7 @@ async fn shell_exec_disabled_by_default_returns_error_without_executing() {
                 subpath: None,
                 shell: None,
                 timeout_ms: Some(1_000),
+                compact: None,
             },
             CancellationToken::new(),
         )
@@ -842,6 +843,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
                     preset: preset.into(),
                     args: Some(args.into_iter().map(str::to_owned).collect()),
                     timeout_ms: None,
+                    compact: None,
                 },
                 CancellationToken::new(),
             )
@@ -855,6 +857,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
                 preset: "cargo_check".into(),
                 args: None,
                 timeout_ms: None,
+                compact: None,
             },
             CancellationToken::new(),
         )

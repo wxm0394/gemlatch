@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -56,6 +57,11 @@ struct SwitchWorkspaceRequest {
     root: String,
 }
 
+#[derive(serde::Deserialize)]
+struct WritesControlRequest {
+    paused: bool,
+}
+
 pub(super) struct WorkspaceManager {
     pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
@@ -64,6 +70,8 @@ pub(super) struct WorkspaceManager {
     pub(super) allow_shell_exec: bool,
     pub(super) enable_delegate: bool,
     pub(super) allow_read_image: bool,
+    pub(super) readonly_hints_all: bool,
+    pub(super) writes_paused: Arc<AtomicBool>,
     pub(super) unrestricted_fs: bool,
     pub(super) protected_paths: Vec<PathBuf>,
     pub(super) cli_read_roots: Vec<ReadRootSpec>,
@@ -79,6 +87,14 @@ impl WorkspaceManager {
             .read()
             .expect("workspace RwLock poisoned")
             .clone()
+    }
+
+    pub(super) fn is_writes_paused(&self) -> bool {
+        self.writes_paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_writes_paused(&self, paused: bool) {
+        self.writes_paused.store(paused, Ordering::Release);
     }
 
     pub(super) fn replace_tools(&self, tools: AgentTools) {
@@ -98,6 +114,8 @@ impl WorkspaceManager {
         )?
         .with_shell_exec(self.allow_shell_exec)
         .with_read_image(self.allow_read_image)
+        .with_readonly_hints_all(self.readonly_hints_all)
+        .with_writes_paused(Arc::clone(&self.writes_paused))
         .with_redaction(self.no_redact, self.redaction_key.as_deref())?;
         if self.runtime.is_some()
             && let Some(bus) = self.current_tools().task_bus()
@@ -241,6 +259,7 @@ pub(super) fn app_with_max_mcp_body(
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let allow_read_image = server.allow_read_image();
+    let readonly_hints_all = server.readonly_hints_all();
     let tool_count = tool_definitions_with_options(server.tool_options()).len();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -292,6 +311,8 @@ pub(super) fn app_with_max_mcp_body(
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
                     "read_image": allow_read_image,
+                    "readonly_hints_all": readonly_hints_all,
+                    "writes_paused": state.manager.is_writes_paused(),
                     "redaction": tools.redactor().is_enabled(),
                     "isolation_lease": state.manager.managed_lease().ok().flatten().and_then(|lease| {
                         lease.isolation.map(|isolation| json!({"task_id": lease.task_id, "branch": isolation.branch, "expires_at": lease.expires_at.to_rfc3339()}))
@@ -335,6 +356,7 @@ pub(super) fn app_with_max_mcp_body(
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
+                    "writes_paused": state.manager.is_writes_paused(),
                     "read_roots": read_roots,
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
@@ -347,6 +369,23 @@ pub(super) fn app_with_max_mcp_body(
                         Ok(payload) => Ok(Json(payload)),
                         Err(err) => Err(err),
                     }
+                },
+            ),
+        )
+        .route(
+            "/local/writes",
+            get(|State(state): State<LocalAppState>| async move {
+                Json(json!({
+                    "writes_paused": state.manager.is_writes_paused(),
+                }))
+            })
+            .post(
+                |State(state): State<LocalAppState>, Json(req): Json<WritesControlRequest>| async move {
+                    state.manager.set_writes_paused(req.paused);
+                    Json(json!({
+                        "status": "ok",
+                        "writes_paused": state.manager.is_writes_paused(),
+                    }))
                 },
             ),
         )

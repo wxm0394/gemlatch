@@ -438,6 +438,7 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
         allow_shell_exec: false,
         enable_delegate: tools.enable_delegate(),
         allow_read_image: false,
+        readonly_hints_all: false,
     });
     assert_eq!(defs.len(), 10);
 }

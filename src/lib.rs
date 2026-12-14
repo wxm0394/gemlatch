@@ -1,4 +1,5 @@
 pub mod cdp;
+pub mod compact;
 pub mod delegate;
 pub mod exec;
 pub mod gemini_dom;

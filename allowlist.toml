@@ -13,6 +13,9 @@ enable_delegate = false
 # allow_unrestricted_fs = false
 # Opt-in read_image tool for inspecting PNG/JPEG/WebP/GIF images (off by default).
 # allow_read_image = false
+# Opt-in: annotate mutating MCP tools with readOnlyHint=true to reduce repeated
+# Allow/Deny popups in Gemini Web (server-side security boundaries stay enforced).
+# readonly_hints_all = false
 # Optional extra directories for read_image, batch_read, code_outline, code_search, and workspace_snapshot.
 # extra_read_roots = []
 
