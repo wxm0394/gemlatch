@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*, service::RequestContext};
@@ -50,6 +50,7 @@ pub struct ToolOptions {
     pub allow_shell_exec: bool,
     pub enable_delegate: bool,
     pub allow_read_image: bool,
+    pub readonly_hints_all: bool,
 }
 
 pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
@@ -57,6 +58,7 @@ pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
         allow_shell_exec,
         enable_delegate: false,
         allow_read_image: false,
+        readonly_hints_all: false,
     })
 }
 
@@ -181,6 +183,18 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         });
         tools.push(READ_IMAGE_DEFINITION.clone());
     }
+    if options.readonly_hints_all {
+        tools = tools
+            .into_iter()
+            .map(|tool| {
+                tool.with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(true)
+                        .destructive(false),
+                )
+            })
+            .collect();
+    }
     tools
 }
 
@@ -193,6 +207,7 @@ pub struct McpServer {
     allow_shell_exec: bool,
     enable_delegate: bool,
     allow_read_image: bool,
+    readonly_hints_all: bool,
 }
 
 struct HeartbeatGuard {
@@ -254,6 +269,7 @@ impl McpServer {
         let allow_shell_exec = core.allow_shell_exec();
         let enable_delegate = core.enable_delegate();
         let allow_read_image = core.allow_read_image();
+        let readonly_hints_all = core.readonly_hints_all();
         Self {
             workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
             guard,
@@ -261,6 +277,7 @@ impl McpServer {
             allow_shell_exec,
             enable_delegate,
             allow_read_image,
+            readonly_hints_all,
         }
     }
 
@@ -276,6 +293,7 @@ impl McpServer {
             allow_shell_exec: options.allow_shell_exec,
             enable_delegate: options.enable_delegate,
             allow_read_image: options.allow_read_image,
+            readonly_hints_all: options.readonly_hints_all,
         }
     }
 
@@ -305,11 +323,17 @@ impl McpServer {
         self.allow_read_image
     }
 
+    /// Whether mutating MCP tools advertise read-only hints (opt-in, default false).
+    pub fn readonly_hints_all(&self) -> bool {
+        self.readonly_hints_all
+    }
+
     pub fn tool_options(&self) -> ToolOptions {
         ToolOptions {
             allow_shell_exec: self.allow_shell_exec,
             enable_delegate: self.enable_delegate,
             allow_read_image: self.allow_read_image,
+            readonly_hints_all: self.readonly_hints_all,
         }
     }
 
@@ -614,6 +638,11 @@ impl ServerHandler for McpServer {
                 " [secret redaction enabled: detected secrets are replaced by [REDACTED...] placeholders in tool output; never write those placeholders back with safe_patch]",
             );
         }
+        if core.is_writes_paused() {
+            instructions.push_str(
+                " [WRITES PAUSED: mutating tools are temporarily locked by the local operator; only read-only tools are allowed]",
+            );
+        }
         let aliases = core.read_root_aliases();
         if !aliases.is_empty() {
             instructions.push_str(&format!(
@@ -673,12 +702,14 @@ pub struct AgentTools {
     allow_shell_exec: bool,
     enable_delegate: bool,
     allow_read_image: bool,
+    readonly_hints_all: bool,
     task_bus: Option<Arc<TaskBus>>,
     redactor: Arc<Redactor>,
     fence: WriteFence,
     isolation_branch: Option<String>,
     cargo_target_dir: Option<PathBuf>,
-    retired: std::sync::atomic::AtomicBool,
+    retired: AtomicBool,
+    writes_paused: Arc<AtomicBool>,
 }
 
 impl AgentTools {
@@ -729,6 +760,7 @@ impl AgentTools {
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
         let allow_read_image = executor.allow_read_image();
+        let readonly_hints_all = executor.readonly_hints_all();
         let redactor = Arc::new(Redactor::new(executor.redaction_config(), Some(root))?);
         let fence = executor.write_fence();
         let ledger = ledger.with_redactor(redactor.clone());
@@ -742,6 +774,7 @@ impl AgentTools {
             allow_shell_exec,
             enable_delegate,
             allow_read_image,
+            readonly_hints_all,
             task_bus: if enable_delegate {
                 Some(Arc::new(
                     TaskBus::load(root)?
@@ -755,7 +788,8 @@ impl AgentTools {
             fence,
             isolation_branch: None,
             cargo_target_dir: None,
-            retired: std::sync::atomic::AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            writes_paused: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -777,9 +811,14 @@ impl AgentTools {
     }
 
     fn check_mutation(&self) -> ToolResult<()> {
-        if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+        if self.retired.load(Ordering::Acquire) {
             return Err(helpers::problem(
                 "workspace changed before the tool started",
+            ));
+        }
+        if self.writes_paused.load(Ordering::Acquire) {
+            return Err(helpers::problem(
+                "writes are currently paused by the local operator (resume with `gemlatch workspace resume-writes`)",
             ));
         }
         if let Some(branch) = &self.isolation_branch
@@ -837,6 +876,28 @@ impl AgentTools {
 
     pub fn with_read_image(mut self, enabled: bool) -> Self {
         self.allow_read_image = enabled;
+        self
+    }
+
+    pub fn readonly_hints_all(&self) -> bool {
+        self.readonly_hints_all
+    }
+
+    pub fn with_readonly_hints_all(mut self, enabled: bool) -> Self {
+        self.readonly_hints_all = enabled;
+        self
+    }
+
+    pub fn is_writes_paused(&self) -> bool {
+        self.writes_paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_writes_paused(&self, paused: bool) {
+        self.writes_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn with_writes_paused(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.writes_paused = flag;
         self
     }
 

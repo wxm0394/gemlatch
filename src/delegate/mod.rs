@@ -249,6 +249,14 @@ pub struct CdpProbeResult {
     pub hint: Option<String>,
 }
 
+fn select_gemini_probe_tab<'a>(page_targets: &[&'a CdpTarget]) -> Option<&'a CdpTarget> {
+    page_targets
+        .iter()
+        .find(|t| session::is_fresh_gemini_app_url(&t.url) || is_specific_gemini_chat_url(&t.url))
+        .or_else(|| page_targets.iter().find(|t| t.url.contains("gemini.google.com")))
+        .copied()
+}
+
 pub async fn probe_cdp_status(
     cdp_port: u16,
     selectors_path: Option<&Path>,
@@ -273,10 +281,7 @@ pub async fn probe_cdp_status(
     };
     let page_targets: Vec<&CdpTarget> =
         targets.iter().filter(|t| t.target_type == "page").collect();
-    let gemini_tab = page_targets
-        .iter()
-        .find(|t| t.url.contains("gemini.google.com"))
-        .copied();
+    let gemini_tab = select_gemini_probe_tab(&page_targets);
     let mut probe_result: Option<PageProbe> = None;
     let mut probe_error: Option<String> = None;
     if let Some(tab) = gemini_tab
@@ -434,6 +439,31 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
         }
         Err(err) => {
             eprintln!("gemlatch workspace set: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_writes(port: u16, paused: bool) -> i32 {
+    match post_json::<Value>(
+        port,
+        "/local/writes",
+        &json!({ "paused": paused }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            let verb = if paused {
+                "pause-writes"
+            } else {
+                "resume-writes"
+            };
+            eprintln!("gemlatch workspace {verb}: {err}");
             1
         }
     }

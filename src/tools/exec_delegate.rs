@@ -1,7 +1,7 @@
 use tokio_util::sync::CancellationToken;
 
 use super::args::{GetPendingTaskArgs, ReportTaskDoneArgs, ScopedExecArgs, ShellExecArgs};
-use super::helpers::{poisoned, problem, tail_utf8};
+use super::helpers::{poisoned, problem};
 use super::{AgentTools, ToolResult, ToolText};
 use crate::redact::{PLACEHOLDER_PREFIX, TextKind, text_kind_for_command};
 use crate::shell::Shell;
@@ -320,7 +320,7 @@ impl AgentTools {
                     res.command = command;
                     let (output, hits) = self.redactor.redact_counted(kind, &res.output_tail);
                     redacted += hits;
-                    res.output_tail = tail_utf8(&output, 4096);
+                    res.output_tail = crate::compact::compact_command_output(&output, 4096).text;
                     results.push(res);
                 }
                 if cancel.is_cancelled() {
@@ -472,7 +472,18 @@ impl AgentTools {
             )
             .await;
         let (passed, text, redacted) = match result {
-            Ok(result) => (result.passed(), result.render(), result.redacted),
+            Ok(mut result) => {
+                if args.compact.unwrap_or(true) {
+                    let compacted = crate::compact::compact_command_output(
+                        &result.output,
+                        crate::compact::DEFAULT_COMPACT_MAX_BYTES,
+                    );
+                    if compacted.compacted {
+                        result.output = compacted.text;
+                    }
+                }
+                (result.passed(), result.render(), result.redacted)
+            }
             Err(error) => {
                 let (text, hits) = self
                     .redactor
@@ -550,7 +561,32 @@ impl AgentTools {
             .record_command(record)
             .err();
         let mut value = match result {
-            Ok(result) => serde_json::to_value(result)?,
+            Ok(mut result) => {
+                let mut was_compacted = false;
+                if args.compact.unwrap_or(false) {
+                    let c_out = crate::compact::compact_command_output(
+                        &result.stdout,
+                        crate::compact::DEFAULT_COMPACT_MAX_BYTES,
+                    );
+                    if c_out.compacted {
+                        result.stdout = c_out.text;
+                        was_compacted = true;
+                    }
+                    let c_err = crate::compact::compact_command_output(
+                        &result.stderr,
+                        crate::compact::DEFAULT_COMPACT_MAX_BYTES,
+                    );
+                    if c_err.compacted {
+                        result.stderr = c_err.text;
+                        was_compacted = true;
+                    }
+                }
+                let mut v = serde_json::to_value(result)?;
+                if was_compacted {
+                    v["compacted"] = serde_json::Value::Bool(true);
+                }
+                v
+            }
             Err(error) => {
                 let (error, count) = self.redactor.redact_counted(kind, &error.to_string());
                 hits += count;

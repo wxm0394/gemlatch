@@ -218,6 +218,7 @@ async fn redaction_keeps_tool_json_and_gateway_key_out_of_audit_and_tasks() {
                 subpath: None,
                 shell: None,
                 timeout_ms: None,
+                compact: None,
             },
             CancellationToken::new(),
         )
@@ -564,6 +565,7 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
                 subpath: None,
                 shell: None,
                 timeout_ms: Some(1_000),
+                compact: None,
             },
             CancellationToken::new(),
         )
@@ -607,6 +609,7 @@ async fn shell_tool_returns_json_and_persists_audit_on_success_failure_timeout()
                     subpath: Some("中文目录".into()),
                     shell: Some(shell),
                     timeout_ms: Some(timeout),
+                    compact: None,
                 },
                 CancellationToken::new(),
             )
