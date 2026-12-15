@@ -302,6 +302,9 @@ pub(super) struct DelegateArgs {
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
+    /// Seconds to wait in queue when another task holds the gateway (HTTP 409; 0 disables waiting; env GEMLATCH_WAIT_IF_BUSY_SEC; default 600).
+    #[arg(long)]
+    pub(super) wait_if_busy_sec: Option<u64>,
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,

@@ -57,6 +57,11 @@ pub const EXIT_CDP_UNAVAILABLE: i32 = 12;
 pub const EXIT_GATE_MISMATCH: i32 = 13;
 pub const EXIT_REVIEW_REJECTED: i32 = 14;
 pub const EXIT_RATE_LIMITED: i32 = 15;
+pub const DEFAULT_WAIT_IF_BUSY_SEC: u64 = 600;
+
+fn default_wait_if_busy_sec() -> u64 {
+    DEFAULT_WAIT_IF_BUSY_SEC
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateErrorKind {
@@ -173,6 +178,8 @@ pub struct DelegateOptions {
     pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
     pub force: bool,
+    #[serde(default = "default_wait_if_busy_sec")]
+    pub wait_if_busy_sec: u64,
     pub timeout_sec: u64,
     pub approval_timeout_sec: u64,
     pub nudge_once: bool,

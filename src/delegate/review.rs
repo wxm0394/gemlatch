@@ -238,6 +238,7 @@ pub(super) async fn run_cross_review(
         web_model_candidates: review_models,
         continue_chat: false,
         force: false,
+        wait_if_busy_sec: 0,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
         approval_timeout_sec: primary_opts.approval_timeout_sec,
         nudge_once: primary_opts.nudge_once,

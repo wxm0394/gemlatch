@@ -286,6 +286,14 @@ async fn main() {
                 web_model_candidates,
                 continue_chat: args.continue_chat,
                 force: args.force,
+                wait_if_busy_sec: args
+                    .wait_if_busy_sec
+                    .or_else(|| {
+                        std::env::var("GEMLATCH_WAIT_IF_BUSY_SEC")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(gemlatch::delegate::DEFAULT_WAIT_IF_BUSY_SEC),
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
                 nudge_once: !args.no_nudge,

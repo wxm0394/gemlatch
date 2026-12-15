@@ -48,6 +48,20 @@ pub(super) struct HealthResponse {
     pub(super) root: Option<String>,
     #[serde(default)]
     pub(super) fs_mode: Option<String>,
+    #[serde(default)]
+    pub(super) active_task_id: Option<String>,
+    #[serde(default)]
+    pub(super) in_flight_calls: usize,
+    #[serde(default)]
+    pub(super) isolation_lease: Option<Value>,
+}
+
+impl HealthResponse {
+    pub(super) fn is_busy(&self) -> bool {
+        self.active_task_id.is_some()
+            || self.in_flight_calls > 0
+            || self.isolation_lease.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
