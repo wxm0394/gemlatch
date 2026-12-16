@@ -1653,7 +1653,10 @@ mod tests {
     fn approval_wait_state_waits_resumes_and_times_out() {
         let mut wait = ApprovalWaitState::default();
         let t0 = Instant::now();
-        assert_eq!(wait.on_visible(t0, false, 180), ApprovalWaitAction::TimedOut);
+        assert_eq!(
+            wait.on_visible(t0, false, 180),
+            ApprovalWaitAction::TimedOut
+        );
         assert_eq!(wait.on_visible(t0, true, 0), ApprovalWaitAction::TimedOut);
 
         assert_eq!(wait.on_visible(t0, true, 10), ApprovalWaitAction::Started);
