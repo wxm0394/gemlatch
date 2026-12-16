@@ -382,7 +382,7 @@ fn next_failover_candidates(
     {
         let filtered: Vec<String> = candidates
             .iter()
-            .filter(|c| !web_model_matches(failed, c))
+            .filter(|c| !web_model_matches(Some(failed), c))
             .cloned()
             .collect();
         if filtered.len() < candidates.len() {
