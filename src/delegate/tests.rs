@@ -525,6 +525,7 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
         timeout_sec: 60,
         wait_for_approval: false,
         approval_timeout_sec: 60,
+        cache_ttl_sec: 0,
         nudge_once: false,
         allow_text_sentinel: false,
         format: OutputFormat::Json,

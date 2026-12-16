@@ -1,6 +1,7 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
 pub mod attach;
 mod batch;
+mod cache;
 mod doctor;
 mod monitor;
 mod report;
@@ -19,6 +20,7 @@ pub use batch::{
     run_delegate_batch, serialize_bounded_batch_json,
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
+pub use cache::parse_cache_ttl_sec;
 pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use review::{CrossReviewSummary, parse_review_findings};
@@ -193,6 +195,8 @@ pub struct DelegateOptions {
     #[serde(default)]
     pub wait_for_approval: bool,
     pub approval_timeout_sec: u64,
+    #[serde(default)]
+    pub cache_ttl_sec: u64,
     pub nudge_once: bool,
     pub allow_text_sentinel: bool,
     pub format: OutputFormat,

@@ -322,6 +322,11 @@ async fn async_main() {
                     std::env::var("GEMLATCH_WAIT_FOR_APPROVAL").ok().as_deref(),
                 ),
                 approval_timeout_sec: args.approval_timeout_sec,
+                cache_ttl_sec: gemlatch::delegate::parse_cache_ttl_sec(
+                    args.cache_ttl_sec,
+                    args.no_cache,
+                    std::env::var("GEMLATCH_CACHE_TTL_SEC").ok().as_deref(),
+                ),
                 nudge_once: !args.no_nudge,
                 allow_text_sentinel: args.allow_text_sentinel,
                 format,
@@ -377,6 +382,12 @@ async fn async_main() {
                 report_path: args.report_path,
                 format,
                 selectors_path: args.selectors,
+                resume: args.resume,
+                cache_ttl_sec: gemlatch::delegate::parse_cache_ttl_sec(
+                    args.cache_ttl_sec,
+                    args.no_cache,
+                    std::env::var("GEMLATCH_CACHE_TTL_SEC").ok().as_deref(),
+                ),
             })
             .await;
             std::process::exit(code);

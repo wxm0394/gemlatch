@@ -54,6 +54,16 @@ pub struct BatchDefaults {
     pub fail_on_review_blocker: Option<bool>,
     #[serde(default)]
     pub attach_any: Option<bool>,
+    #[serde(default)]
+    pub isolate: Option<bool>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub export_patch_only: Option<bool>,
+    #[serde(default)]
+    pub share_cargo_target: Option<bool>,
+    #[serde(default)]
+    pub cache_ttl_sec: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -83,6 +93,16 @@ pub struct BatchTaskItem {
     pub attach: Vec<String>,
     #[serde(default)]
     pub attach_any: Option<bool>,
+    #[serde(default)]
+    pub isolate: Option<bool>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub export_patch_only: Option<bool>,
+    #[serde(default)]
+    pub share_cargo_target: Option<bool>,
+    #[serde(default)]
+    pub cache_ttl_sec: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -107,6 +127,8 @@ pub struct BatchCliOptions {
     pub report_path: Option<PathBuf>,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+    pub resume: bool,
+    pub cache_ttl_sec: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,6 +253,66 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
     }
     trimmed.items.clear();
     serde_json::to_string(&trimmed).unwrap_or_else(|_| "{}".into())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BatchCheckpoint {
+    batch_id: String,
+    items: Vec<BatchItemCompact>,
+}
+
+fn batch_checkpoint_path(workspace_root: Option<&Path>, batch_id: &str) -> PathBuf {
+    let base = workspace_root
+        .unwrap_or(Path::new("."))
+        .join(".mcp-trash")
+        .join("reports");
+    base.join(format!("batch_{batch_id}.checkpoint.json"))
+}
+
+fn load_batch_checkpoint(
+    workspace_root: Option<&Path>,
+    batch_id: &str,
+) -> std::collections::HashMap<String, BatchItemCompact> {
+    let path = batch_checkpoint_path(workspace_root, batch_id);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(cp) = serde_json::from_str::<BatchCheckpoint>(&raw) else {
+        return std::collections::HashMap::new();
+    };
+    cp.items
+        .into_iter()
+        .filter(|it| it.exit_code == EXIT_COMPLETED && it.status != "skipped")
+        .map(|it| (it.id.clone(), it))
+        .collect()
+}
+
+fn save_batch_checkpoint(
+    workspace_root: Option<&Path>,
+    batch_id: &str,
+    items: &[BatchItemCompact],
+) {
+    let target = batch_checkpoint_path(workspace_root, batch_id);
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let cp = BatchCheckpoint {
+        batch_id: batch_id.to_owned(),
+        items: items.to_vec(),
+    };
+    let Ok(bytes) = serde_json::to_vec_pretty(&cp) else {
+        return;
+    };
+    let Ok(mut tmp) = NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if tmp.write_all(&bytes).is_err() {
+        return;
+    }
+    let _ = tmp.persist(&target);
 }
 
 fn write_batch_report(
@@ -421,6 +503,12 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         .map(|m| parse_web_model_candidates(&m.into_vec()))
         .unwrap_or_default();
 
+    let completed_checkpoint = if cli.resume {
+        load_batch_checkpoint(report_workspace_root.as_deref(), &batch_id)
+    } else {
+        std::collections::HashMap::new()
+    };
+
     let mut items_out: Vec<BatchItemCompact> = Vec::with_capacity(manifest.tasks.len());
     let mut error_codes: Vec<i32> = Vec::new();
     let mut abort_reason: Option<String> = None;
@@ -430,6 +518,15 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             .id
             .clone()
             .unwrap_or_else(|| format!("item_{}", idx + 1));
+        if let Some(prev) = completed_checkpoint.get(&item_id) {
+            eprintln!(
+                "[GemLatch] Resuming batch '{batch_id}': skipping already completed item '{item_id}'."
+            );
+            let mut resumed = prev.clone();
+            resumed.index = idx;
+            items_out.push(resumed);
+            continue;
+        }
         if let Some(ref reason) = abort_reason {
             items_out.push(BatchItemCompact {
                 id: item_id,
@@ -511,6 +608,10 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 std::env::var("GEMLATCH_WAIT_FOR_APPROVAL").ok().as_deref(),
             ),
             approval_timeout_sec: manifest.defaults.approval_timeout_sec.unwrap_or(180),
+            cache_ttl_sec: item
+                .cache_ttl_sec
+                .or(manifest.defaults.cache_ttl_sec)
+                .unwrap_or(cli.cache_ttl_sec),
             nudge_once: true,
             allow_text_sentinel: false,
             format: cli.format,
@@ -535,7 +636,38 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             batch_index: Some(idx),
             allowed_write_globs: Vec::new(),
             forbidden_paths: Vec::new(),
-            managed: None,
+            managed: if item.isolate.or(manifest.defaults.isolate).unwrap_or(false) {
+                let item_timeout = item
+                    .timeout_sec
+                    .or(manifest.defaults.timeout_sec)
+                    .unwrap_or(600);
+                let item_review = item
+                    .cross_review
+                    .or(manifest.defaults.cross_review)
+                    .unwrap_or(false);
+                let review_timeout = manifest.defaults.review_timeout_sec.unwrap_or(300);
+                Some(crate::runtime_state::ManagedTaskRequest {
+                    isolate: true,
+                    base_ref: item
+                        .base_ref
+                        .clone()
+                        .or_else(|| manifest.defaults.base_ref.clone()),
+                    export_patch_only: item
+                        .export_patch_only
+                        .or(manifest.defaults.export_patch_only)
+                        .unwrap_or(false),
+                    share_cargo_target: item
+                        .share_cargo_target
+                        .or(manifest.defaults.share_cargo_target)
+                        .unwrap_or(false),
+                    timeout_sec: item_timeout
+                        .saturating_add(if item_review { review_timeout } else { 0 })
+                        .saturating_add(60),
+                    worker_pid: Some(std::process::id()),
+                })
+            } else {
+                None
+            },
             detach: false,
             lease_owner: None,
         };
@@ -593,6 +725,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 });
             }
         }
+        save_batch_checkpoint(report_workspace_root.as_deref(), &batch_id, &items_out);
     }
 
     let total = items_out.len();
@@ -667,4 +800,43 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     }
 
     batch_exit_code
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn batch_checkpoint_roundtrip_only_resumes_completed_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![
+            BatchItemCompact {
+                id: "repo_a".into(),
+                index: 0,
+                task_id: Some("task_1".into()),
+                status: "completed".into(),
+                exit_code: EXIT_COMPLETED,
+                exit_reason: "completed".into(),
+                duration_ms: 1200,
+                report_path: None,
+                summary: Some("A done".into()),
+            },
+            BatchItemCompact {
+                id: "repo_b".into(),
+                index: 1,
+                task_id: Some("task_2".into()),
+                status: "timed_out".into(),
+                exit_code: EXIT_TIMED_OUT,
+                exit_reason: "timed_out".into(),
+                duration_ms: 5000,
+                report_path: None,
+                summary: Some("B timeout".into()),
+            },
+        ];
+        save_batch_checkpoint(Some(dir.path()), "nightly_1", &items);
+        let loaded = load_batch_checkpoint(Some(dir.path()), "nightly_1");
+        assert!(loaded.contains_key("repo_a"));
+        assert!(!loaded.contains_key("repo_b"));
+        assert_eq!(loaded["repo_a"].summary.as_deref(), Some("A done"));
+    }
 }

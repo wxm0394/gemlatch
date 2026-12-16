@@ -400,11 +400,43 @@ fn next_failover_candidates(
     }
 }
 
+async fn resolve_cache_workspace(opts: &DelegateOptions) -> Option<PathBuf> {
+    if let Some(ws) = &opts.workspace {
+        return fs::canonicalize(ws).ok().map(strip_verbatim_prefix);
+    }
+    get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|h| h.root)
+        .map(PathBuf::from)
+        .and_then(|p| fs::canonicalize(&p).ok().map(strip_verbatim_prefix))
+}
+
 pub(super) async fn execute_delegate_internal(
     mut opts: DelegateOptions,
 ) -> Result<DelegateReport, DelegateError> {
+    let cache_lookup = if super::cache::is_cacheable(&opts) {
+        resolve_cache_workspace(&opts).await.map(|ws| {
+            let key = super::cache::compute_cache_key(&ws, &opts);
+            (ws, key)
+        })
+    } else {
+        None
+    };
+    if let Some((ref ws, ref key)) = cache_lookup
+        && let Some(cached) = super::cache::load_cached_report(ws, key, opts.cache_ttl_sec)
+    {
+        eprintln!(
+            "[GemLatch] Cache hit for read-only task (key={}, ttl={}s); skipping Gemini Web.",
+            &key[..12],
+            opts.cache_ttl_sec
+        );
+        return Ok(cached);
+    }
+
     loop {
         let prepared = Box::pin(prepare_delegate(opts.clone())).await?;
+        let report_ws = prepared.workspace_root.clone();
         let report = Box::pin(execute_prepared(prepared)).await?;
         let failover_reason =
             if report.status == TaskStatus::RateLimited && report.changed_files.is_empty() {
@@ -425,6 +457,10 @@ pub(super) async fn execute_delegate_internal(
             opts.web_model_candidates = next_models;
             opts.continue_chat = false;
             continue;
+        }
+        if let Some((ref ws, ref key)) = cache_lookup {
+            let target_ws = report_ws.as_deref().unwrap_or(ws.as_path());
+            super::cache::store_cached_report(target_ws, key, &report);
         }
         return Ok(report);
     }
@@ -471,6 +507,8 @@ pub(super) async fn prepare_delegate_with_poll_interval(
     let raw_web_model_candidates = opts.web_model_candidates.clone();
 
     loop {
+        let preflight_lock =
+            super::cache::PreflightLock::acquire(opts.port, Duration::from_secs(5)).await;
         let health =
             match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3)).await {
                 Ok(h) if h.status == "ok" => h,
@@ -536,6 +574,7 @@ pub(super) async fn prepare_delegate_with_poll_interval(
                             ),
                         );
                         if can_queue && is_http_conflict(&err) {
+                            drop(preflight_lock);
                             wait_for_gateway_idle(
                                 opts.port,
                                 queue_deadline,
@@ -649,6 +688,7 @@ pub(super) async fn prepare_delegate_with_poll_interval(
             Err(err) => {
                 let classified = classify_http_error(&err, "failed to submit task");
                 if can_queue && is_http_conflict(&err) {
+                    drop(preflight_lock);
                     wait_for_gateway_idle(opts.port, queue_deadline, poll_interval, classified)
                         .await?;
                     continue;
