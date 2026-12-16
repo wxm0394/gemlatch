@@ -19,6 +19,16 @@ use crate::write_fence::WriteFence;
 
 const TASKS_PATH: &str = ".mcp-trash/tasks.json";
 const MAX_TASK_HISTORY: usize = 20;
+const DEFAULT_STALE_TASK_SEC: u64 = 180;
+
+pub fn parse_stale_task_sec(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STALE_TASK_SEC)
+}
+
+fn configured_stale_task_sec() -> u64 {
+    parse_stale_task_sec(std::env::var("GEMLATCH_STALE_TASK_SEC").ok().as_deref())
+}
 const MAX_RECENT_TOOLS: usize = 16;
 const MAX_REPORT_SUMMARY_BYTES: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -537,6 +547,7 @@ impl TaskBus {
         };
 
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.reap_stale_locked(&mut guard, configured_stale_task_sec());
         let mut next_data = guard.data.clone();
         let timestamp = now();
         let mut next_seq = guard.seq;
@@ -1112,8 +1123,51 @@ impl TaskBus {
         guard.heartbeat.recent_tools.drain(..excess);
     }
 
+    fn reap_stale_locked(&self, guard: &mut BusState, stale_sec: u64) -> Option<String> {
+        if stale_sec == 0 || guard.heartbeat.in_flight_calls > 0 {
+            return None;
+        }
+        let heartbeat_ts = guard
+            .heartbeat
+            .last_activity_at
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let active = guard
+            .data
+            .tasks
+            .iter_mut()
+            .rev()
+            .find(|task| !task.status.is_terminal())?;
+        let task_ts = chrono::DateTime::parse_from_rfc3339(&active.updated_at)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))?;
+        let latest_ts = match heartbeat_ts {
+            Some(hb) if hb > task_ts => hb,
+            _ => task_ts,
+        };
+        let idle_secs = Utc::now().signed_duration_since(latest_ts).num_seconds();
+        if idle_secs < stale_sec as i64 {
+            return None;
+        }
+        let reaped_id = active.task_id.clone();
+        let timestamp = now();
+        guard.seq = guard.seq.saturating_add(1);
+        active.status = TaskStatus::TimedOut;
+        active.updated_at = timestamp.clone();
+        active.completed_at = Some(timestamp);
+        active.seq = guard.seq;
+        let _ = self.persist(&guard.data);
+        self.notify_tx.send_replace(guard.seq);
+        eprintln!(
+            "[GemLatch] Auto-reaped stale zombie task {reaped_id} (idle {idle_secs}s >= {stale_sec}s, in_flight_calls=0)"
+        );
+        Some(reaped_id)
+    }
+
     pub fn active_task_id(&self) -> Option<String> {
-        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.reap_stale_locked(&mut guard, configured_stale_task_sec());
         guard
             .data
             .tasks
@@ -1477,5 +1531,48 @@ mod tests {
         assert_eq!(close, "[[[END_GL_RESULT_9ca1047b3875d62e]]]");
         assert!(!open.contains('<') && !open.contains('>'));
         assert!(!close.contains('<') && !close.contains('>'));
+    }
+
+    #[test]
+    fn parse_stale_task_sec_handles_default_zero_and_override() {
+        assert_eq!(parse_stale_task_sec(None), DEFAULT_STALE_TASK_SEC);
+        assert_eq!(parse_stale_task_sec(Some("0")), 0);
+        assert_eq!(parse_stale_task_sec(Some("300")), 300);
+        assert_eq!(parse_stale_task_sec(Some("bad")), DEFAULT_STALE_TASK_SEC);
+    }
+
+    #[test]
+    fn reap_stale_zombie_task_releases_bus_and_respects_in_flight_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = TaskBus::load(dir.path()).unwrap();
+
+        let first = bus.submit_task(sample_req("stale recon", false)).unwrap();
+        assert_eq!(
+            bus.active_task_id().as_deref(),
+            Some(first.task_id.as_str())
+        );
+
+        // Backdate updated_at by 10 minutes and verify in_flight_calls protects it.
+        let ten_min_ago = (Utc::now() - chrono::Duration::minutes(10))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        {
+            let mut guard = bus.state.lock().unwrap();
+            guard.data.tasks.last_mut().unwrap().updated_at = ten_min_ago;
+            guard.heartbeat.in_flight_calls = 1;
+            assert!(bus.reap_stale_locked(&mut guard, 180).is_none());
+            guard.heartbeat.in_flight_calls = 0;
+        }
+
+        // Now idle with in_flight_calls == 0: active_task_id should auto-reap it.
+        assert!(bus.active_task_id().is_none());
+        let snap = bus.get_task(&first.task_id).unwrap();
+        assert_eq!(snap.task.status, TaskStatus::TimedOut);
+
+        // Next submission must succeed without 409 Conflict.
+        let second = bus.submit_task(sample_req("fresh recon", false)).unwrap();
+        assert_eq!(
+            bus.active_task_id().as_deref(),
+            Some(second.task_id.as_str())
+        );
     }
 }
