@@ -126,7 +126,15 @@ impl AgentTools {
         if !inline.is_empty() {
             payload["context"] = inline.into();
         }
-        if let Some(repo_map) = self.build_compact_repo_map() {
+        if task.template == Some(crate::task_bus::TaskTemplate::Ops) {
+            if let Some(ops_snapshot) = self.build_compact_ops_snapshot() {
+                let (safe_ops, hits) = self
+                    .redactor
+                    .redact_counted(TextKind::Source, &ops_snapshot);
+                count += hits;
+                payload["ops_snapshot"] = safe_ops.into();
+            }
+        } else if let Some(repo_map) = self.build_compact_repo_map() {
             let (safe_map, hits) = self.redactor.redact_counted(TextKind::Source, &repo_map);
             count += hits;
             payload["repo_map"] = safe_map.into();
@@ -201,6 +209,63 @@ impl AgentTools {
             &out,
             3072,
             "\n[repo_map truncated]",
+        ))
+    }
+
+    fn build_compact_ops_snapshot(&self) -> Option<String> {
+        if std::env::var("GEMLATCH_PRELOAD_OPS_SNAPSHOT")
+            .ok()
+            .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        let mut out = String::new();
+        out.push_str(&format!(
+            "[HOST] os={} arch={}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        let probes: &[(&str, &str, &[&str], usize)] = &[
+            ("UPTIME", "uptime", &[], 2),
+            ("DISK", "df", &["-h", "-x", "tmpfs", "-x", "devtmpfs"], 12),
+            ("MEM", "free", &["-h"], 6),
+            (
+                "SYSTEMD_FAILED",
+                "systemctl",
+                &["--failed", "--no-pager", "--plain", "--no-legend"],
+                12,
+            ),
+            (
+                "DOCKER",
+                "docker",
+                &["ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
+                15,
+            ),
+        ];
+        for (label, prog, args, max_lines) in probes {
+            if let Ok(output) = std::process::Command::new(prog).args(*args).output()
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty())
+                    .take(*max_lines)
+                    .collect();
+                if !lines.is_empty() {
+                    out.push_str(&format!("[{label}]\n"));
+                    for line in lines {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        Some(crate::guard::truncate_utf8(
+            &out,
+            2560,
+            "\n[ops_snapshot truncated]",
         ))
     }
 
