@@ -810,7 +810,11 @@ mod optimization_tests {
         let root = dir.path().join("ws");
         std::fs::create_dir(&root).unwrap();
         let allowlist = dir.path().join("allowlist.ops.toml");
-        std::fs::write(&allowlist, include_str!("../../examples/allowlist.ops.toml")).unwrap();
+        std::fs::write(
+            &allowlist,
+            include_str!("../../examples/allowlist.ops.toml"),
+        )
+        .unwrap();
 
         let tools = AgentTools::new(&root, &allowlist).unwrap();
         assert!(!tools.allow_shell_exec());
@@ -832,7 +836,11 @@ mod optimization_tests {
         let root = dir.path().join("ws");
         std::fs::create_dir(&root).unwrap();
         let allowlist = dir.path().join("allowlist.ops.toml");
-        std::fs::write(&allowlist, include_str!("../../examples/allowlist.ops.toml")).unwrap();
+        std::fs::write(
+            &allowlist,
+            include_str!("../../examples/allowlist.ops.toml"),
+        )
+        .unwrap();
 
         let tools = AgentTools::new(&root, &allowlist).unwrap();
         let bus = tools.task_bus().unwrap();
