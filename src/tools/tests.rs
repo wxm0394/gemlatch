@@ -746,7 +746,6 @@ mod optimization_tests {
         let out = tools.code_outline(CodeOutlineArgs {
             subpath: None,
             max_files: Some(20),
-            max_response_bytes: None,
         });
         assert!(out.contains("mod.py:"), "{out}");
         assert!(out.contains("class Hero"), "{out}");
@@ -773,7 +772,7 @@ mod optimization_tests {
         let task = bus
             .submit_task(crate::task_bus::SubmitTaskRequest {
                 prompt: "Inspect app".into(),
-                mode: "new".into(),
+                mode: Some("new".into()),
                 constraints: vec![],
                 acceptance_criteria: vec![],
                 acceptance_commands: vec![],
@@ -782,14 +781,15 @@ mod optimization_tests {
                 max_acceptance_retries: None,
                 template: None,
                 context_files: vec![],
-                review_feedback: None,
-                batch_id: None,
-                batch_index: None,
                 allowed_write_globs: vec![],
                 forbidden_paths: vec![],
-                isolation_branch: None,
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
                 base_head: None,
-                report_path: None,
+                batch_id: None,
+                batch_index: None,
                 force: false,
             })
             .unwrap();
