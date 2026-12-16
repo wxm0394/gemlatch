@@ -224,7 +224,6 @@ fn parses_and_clamps_ready_timeout_secs() {
     assert_eq!(parse_ready_timeout_secs(Some("999")), 300);
 }
 
-
 #[test]
 fn health_response_is_busy_checks_task_inflight_and_lease() {
     use super::session::HealthResponse;
@@ -342,7 +341,11 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
 
     use super::watchdog::prepare_delegate_with_poll_interval;
 
@@ -379,7 +382,11 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
                     let n = hp.fetch_add(1, Ordering::SeqCst);
                     // Busy on initial check and first wait poll, idle from poll #2 onward.
                     let active = if n < 2 { Some("task_prev") } else { None };
-                    let root = if sw.load(Ordering::SeqCst) { ws_b } else { ws_a };
+                    let root = if sw.load(Ordering::SeqCst) {
+                        ws_b
+                    } else {
+                        ws_a
+                    };
                     Json(json!({
                         "status": "ok",
                         "delegate": true,
@@ -399,7 +406,11 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
                 let ws_a = ws_a_g.clone();
                 let ws_b = ws_b_g.clone();
                 async move {
-                    let root = if sw.load(Ordering::SeqCst) { ws_b } else { ws_a };
+                    let root = if sw.load(Ordering::SeqCst) {
+                        ws_b
+                    } else {
+                        ws_a
+                    };
                     Json(json!({
                         "root": root,
                         "read_roots": [],

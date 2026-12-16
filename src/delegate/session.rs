@@ -58,9 +58,7 @@ pub(super) struct HealthResponse {
 
 impl HealthResponse {
     pub(super) fn is_busy(&self) -> bool {
-        self.active_task_id.is_some()
-            || self.in_flight_calls > 0
-            || self.isolation_lease.is_some()
+        self.active_task_id.is_some() || self.in_flight_calls > 0 || self.isolation_lease.is_some()
     }
 }
 

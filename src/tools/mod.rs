@@ -187,11 +187,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         tools = tools
             .into_iter()
             .map(|tool| {
-                tool.with_annotations(
-                    ToolAnnotations::new()
-                        .read_only(true)
-                        .destructive(false),
-                )
+                tool.with_annotations(ToolAnnotations::new().read_only(true).destructive(false))
             })
             .collect();
     }

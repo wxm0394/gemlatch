@@ -390,23 +390,22 @@ pub(super) async fn prepare_delegate_with_poll_interval(
     let raw_web_model_candidates = opts.web_model_candidates.clone();
 
     loop {
-        let health = match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3))
-            .await
-        {
-            Ok(h) if h.status == "ok" => h,
-            Ok(_) => {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::GatewayUnreachable,
-                    format!("gateway on port {} is not healthy", opts.port),
-                ));
-            }
-            Err(err) => {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::GatewayUnreachable,
-                    format!("cannot reach gateway on 127.0.0.1:{}: {err}", opts.port),
-                ));
-            }
-        };
+        let health =
+            match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3)).await {
+                Ok(h) if h.status == "ok" => h,
+                Ok(_) => {
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::GatewayUnreachable,
+                        format!("gateway on port {} is not healthy", opts.port),
+                    ));
+                }
+                Err(err) => {
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::GatewayUnreachable,
+                        format!("cannot reach gateway on 127.0.0.1:{}: {err}", opts.port),
+                    ));
+                }
+            };
         if !health.delegate.unwrap_or(false) {
             return Err(DelegateError::new(
                 DelegateErrorKind::GatewayUnreachable,

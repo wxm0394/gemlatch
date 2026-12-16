@@ -398,6 +398,9 @@ mod tests {
             redaction: None,
             root: Some("D:\\repo".into()),
             fs_mode: Some("sandbox".into()),
+            active_task_id: None,
+            in_flight_calls: 0,
+            isolation_lease: None,
         })
     }
 
