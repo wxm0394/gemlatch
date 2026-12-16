@@ -506,6 +506,10 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 .timeout_sec
                 .or(manifest.defaults.timeout_sec)
                 .unwrap_or(600),
+            wait_for_approval: super::parse_wait_for_approval(
+                false,
+                std::env::var("GEMLATCH_WAIT_FOR_APPROVAL").ok().as_deref(),
+            ),
             approval_timeout_sec: manifest.defaults.approval_timeout_sec.unwrap_or(180),
             nudge_once: true,
             allow_text_sentinel: false,

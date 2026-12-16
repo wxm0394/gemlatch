@@ -317,6 +317,10 @@ async fn async_main() {
                     })
                     .unwrap_or(gemlatch::delegate::DEFAULT_WAIT_IF_BUSY_SEC),
                 timeout_sec: args.timeout_sec,
+                wait_for_approval: gemlatch::delegate::parse_wait_for_approval(
+                    args.wait_for_approval,
+                    std::env::var("GEMLATCH_WAIT_FOR_APPROVAL").ok().as_deref(),
+                ),
                 approval_timeout_sec: args.approval_timeout_sec,
                 nudge_once: !args.no_nudge,
                 allow_text_sentinel: args.allow_text_sentinel,

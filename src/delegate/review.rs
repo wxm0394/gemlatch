@@ -240,6 +240,7 @@ pub(super) async fn run_cross_review(
         force: false,
         wait_if_busy_sec: 0,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
+        wait_for_approval: primary_opts.wait_for_approval,
         approval_timeout_sec: primary_opts.approval_timeout_sec,
         nudge_once: primary_opts.nudge_once,
         allow_text_sentinel: false,
