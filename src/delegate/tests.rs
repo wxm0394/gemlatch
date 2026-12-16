@@ -523,6 +523,7 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
         force: false,
         wait_if_busy_sec: 5,
         timeout_sec: 60,
+        wait_for_approval: false,
         approval_timeout_sec: 60,
         nudge_once: false,
         allow_text_sentinel: false,
@@ -593,4 +594,16 @@ fn select_stale_gemini_tab_ids_prunes_only_excess_history_chats() {
 
     // max_keep=0 disables pruning.
     assert!(select_stale_gemini_tab_ids(&targets, None, 0).is_empty());
+}
+
+#[test]
+fn parses_wait_for_approval_flag_and_env() {
+    assert!(parse_wait_for_approval(true, None));
+    assert!(parse_wait_for_approval(true, Some("0")));
+    assert!(parse_wait_for_approval(false, Some("1")));
+    assert!(parse_wait_for_approval(false, Some("true")));
+    assert!(parse_wait_for_approval(false, Some(" YES ")));
+    assert!(!parse_wait_for_approval(false, None));
+    assert!(!parse_wait_for_approval(false, Some("0")));
+    assert!(!parse_wait_for_approval(false, Some("false")));
 }

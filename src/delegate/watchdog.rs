@@ -1098,6 +1098,42 @@ fn available_reply<'a>(preview: &'a str, saved_reply: Option<&'a str>) -> &'a st
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalWaitAction {
+    Started,
+    Waiting,
+    TimedOut,
+}
+
+#[derive(Default)]
+struct ApprovalWaitState {
+    started_at: Option<Instant>,
+}
+
+impl ApprovalWaitState {
+    fn on_visible(&mut self, now: Instant, enabled: bool, timeout_sec: u64) -> ApprovalWaitAction {
+        if !enabled || timeout_sec == 0 {
+            return ApprovalWaitAction::TimedOut;
+        }
+        match self.started_at {
+            None => {
+                self.started_at = Some(now);
+                ApprovalWaitAction::Started
+            }
+            Some(since)
+                if now.saturating_duration_since(since) < Duration::from_secs(timeout_sec) =>
+            {
+                ApprovalWaitAction::Waiting
+            }
+            Some(_) => ApprovalWaitAction::TimedOut,
+        }
+    }
+
+    fn on_cleared(&mut self) -> bool {
+        self.started_at.take().is_some()
+    }
+}
+
 async fn watchdog_loop(
     mut page: DelegatePage<'_>,
     mut baseline_replies: usize,
@@ -1111,6 +1147,7 @@ async fn watchdog_loop(
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
+    let mut approval_wait = ApprovalWaitState::default();
 
     loop {
         let iter_started = Instant::now();
@@ -1168,16 +1205,49 @@ async fn watchdog_loop(
             Ok(pair) => pair,
             Err(probe) => {
                 page.observe_chat_url(&probe.url, session, last_saved_url);
-                let fallback =
-                    available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
-                return Ok(page
-                    .finish_human(last_envelope.as_ref(), HumanBlock::ApprovalCard, fallback)
-                    .await);
+                match approval_wait.on_visible(
+                    Instant::now(),
+                    page.opts.wait_for_approval,
+                    page.opts.approval_timeout_sec,
+                ) {
+                    ApprovalWaitAction::Started => {
+                        eprintln!(
+                            "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Waiting up to {}s for manual approval in Chrome...",
+                            page.opts.approval_timeout_sec
+                        );
+                        notify_approval_required();
+                        stability.reset_idle();
+                        sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    ApprovalWaitAction::Waiting => {
+                        stability.reset_idle();
+                        sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    ApprovalWaitAction::TimedOut => {
+                        let fallback = available_reply(
+                            &probe.last_reply_preview,
+                            saved_partial_reply.as_deref(),
+                        );
+                        return Ok(page
+                            .finish_human(
+                                last_envelope.as_ref(),
+                                HumanBlock::ApprovalCard,
+                                fallback,
+                            )
+                            .await);
+                    }
+                }
             }
         };
 
         if let Ok(probe) = &probe_res {
             page.observe_chat_url(&probe.value.url, session, last_saved_url);
+            if !probe.value.approval_card_visible && approval_wait.on_cleared() {
+                eprintln!("[GemLatch] Approval card cleared; resuming task monitoring...");
+                stability.reset_idle();
+            }
         }
 
         let task =
@@ -1252,6 +1322,30 @@ async fn watchdog_loop(
             }
             page.observe_chat_url(&latest.url, session, last_saved_url);
             if let Some(block) = HumanBlock::from_probe(&latest) {
+                if matches!(block, HumanBlock::ApprovalCard) {
+                    match approval_wait.on_visible(
+                        Instant::now(),
+                        page.opts.wait_for_approval,
+                        page.opts.approval_timeout_sec,
+                    ) {
+                        ApprovalWaitAction::Started => {
+                            eprintln!(
+                                "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Waiting up to {}s for manual approval in Chrome...",
+                                page.opts.approval_timeout_sec
+                            );
+                            notify_approval_required();
+                            stability.reset_idle();
+                            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                            continue;
+                        }
+                        ApprovalWaitAction::Waiting => {
+                            stability.reset_idle();
+                            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                            continue;
+                        }
+                        ApprovalWaitAction::TimedOut => {}
+                    }
+                }
                 let fallback = available_reply(&reply, saved_partial_reply.as_deref());
                 return Ok(page.finish_human(envelope, block, fallback).await);
             }
@@ -1551,8 +1645,36 @@ async fn finish_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, HumanBlock, Instant, PageProbe, ReplyStability, desktop_notify_disabled,
+        ApprovalWaitAction, ApprovalWaitState, Duration, HumanBlock, Instant, PageProbe,
+        ReplyStability, desktop_notify_disabled,
     };
+
+    #[test]
+    fn approval_wait_state_waits_resumes_and_times_out() {
+        let mut wait = ApprovalWaitState::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            wait.on_visible(t0, false, 180),
+            ApprovalWaitAction::TimedOut
+        );
+        assert_eq!(wait.on_visible(t0, true, 0), ApprovalWaitAction::TimedOut);
+
+        assert_eq!(wait.on_visible(t0, true, 10), ApprovalWaitAction::Started);
+        assert_eq!(
+            wait.on_visible(t0 + Duration::from_secs(5), true, 10),
+            ApprovalWaitAction::Waiting
+        );
+        assert!(wait.on_cleared());
+        assert!(!wait.on_cleared());
+
+        // Second approval card starts a fresh timer and times out cleanly.
+        let t1 = t0 + Duration::from_secs(6);
+        assert_eq!(wait.on_visible(t1, true, 10), ApprovalWaitAction::Started);
+        assert_eq!(
+            wait.on_visible(t1 + Duration::from_secs(10), true, 10),
+            ApprovalWaitAction::TimedOut
+        );
+    }
 
     #[test]
     fn approval_card_takes_precedence_over_other_page_states() {

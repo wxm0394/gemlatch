@@ -63,6 +63,15 @@ fn default_wait_if_busy_sec() -> u64 {
     DEFAULT_WAIT_IF_BUSY_SEC
 }
 
+pub fn parse_wait_for_approval(flag: bool, env_val: Option<&str>) -> bool {
+    flag || env_val.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateErrorKind {
     RateLimited,
@@ -181,6 +190,8 @@ pub struct DelegateOptions {
     #[serde(default = "default_wait_if_busy_sec")]
     pub wait_if_busy_sec: u64,
     pub timeout_sec: u64,
+    #[serde(default)]
+    pub wait_for_approval: bool,
     pub approval_timeout_sec: u64,
     pub nudge_once: bool,
     pub allow_text_sentinel: bool,
