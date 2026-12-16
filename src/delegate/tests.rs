@@ -555,3 +555,42 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
     gw_server.abort();
     cdp_server.abort();
 }
+
+#[test]
+fn select_stale_gemini_tab_ids_prunes_only_excess_history_chats() {
+    use super::session::{parse_max_gemini_history_tabs, select_stale_gemini_tab_ids};
+    use crate::cdp::CdpTarget;
+
+    assert_eq!(parse_max_gemini_history_tabs(None), 2);
+    assert_eq!(parse_max_gemini_history_tabs(Some("0")), 0);
+    assert_eq!(parse_max_gemini_history_tabs(Some("4")), 4);
+    assert_eq!(parse_max_gemini_history_tabs(Some("bad")), 2);
+
+    let tab = |id: &str, url: &str| CdpTarget {
+        id: id.into(),
+        target_type: "page".into(),
+        title: "Gemini".into(),
+        url: url.into(),
+        web_socket_debugger_url: Some(format!("ws://127.0.0.1:9222/devtools/page/{id}")),
+    };
+
+    let targets = vec![
+        tab("fresh", "https://gemini.google.com/app"),
+        tab("other", "https://example.com"),
+        tab("chat1", "https://gemini.google.com/app/aaa111"),
+        tab("chat2", "https://gemini.google.com/app/bbb222"),
+        tab("chat3", "https://gemini.google.com/app/ccc333"),
+        tab("chat4", "https://gemini.google.com/app/ddd444"),
+    ];
+
+    // Keep 2 most recent chats, never touch fresh `/app`, non-Gemini, or protected chat3.
+    let stale = select_stale_gemini_tab_ids(&targets, Some("chat3"), 2);
+    assert_eq!(stale, vec!["chat4"]);
+
+    // Without protection, closes chat3 and chat4.
+    let stale_unprotected = select_stale_gemini_tab_ids(&targets, None, 2);
+    assert_eq!(stale_unprotected, vec!["chat3", "chat4"]);
+
+    // max_keep=0 disables pruning.
+    assert!(select_stale_gemini_tab_ids(&targets, None, 0).is_empty());
+}

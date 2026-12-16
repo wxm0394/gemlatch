@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
-use crate::cdp::{CdpClient, CdpTarget, open_tab};
+use crate::cdp::{CdpClient, CdpTarget, close_tab, open_tab};
 use crate::gemini_dom::{DomError, DomSelectors, probe_page};
 use crate::local_http::{LocalHttpError, post_json};
 use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
@@ -16,6 +16,38 @@ use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
 const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
+const DEFAULT_MAX_GEMINI_HISTORY_TABS: usize = 2;
+
+pub(super) fn parse_max_gemini_history_tabs(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_GEMINI_HISTORY_TABS)
+}
+
+pub(super) fn select_stale_gemini_tab_ids(
+    targets: &[CdpTarget],
+    protect_target_id: Option<&str>,
+    max_keep: usize,
+) -> Vec<String> {
+    if max_keep == 0 {
+        return Vec::new();
+    }
+    let mut kept = 0usize;
+    let mut to_close = Vec::new();
+    for t in targets {
+        if t.target_type != "page" || !is_specific_gemini_chat_url(&t.url) {
+            continue;
+        }
+        if protect_target_id.is_some_and(|id| id == t.id) {
+            continue;
+        }
+        if kept < max_keep {
+            kept += 1;
+        } else {
+            to_close.push(t.id.clone());
+        }
+    }
+    to_close
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WebSessionMeta {
@@ -141,7 +173,7 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
         DomError::Selectors(_) => DelegateErrorKind::LocalError,
         DomError::Cdp(_)
         | DomError::InputNotFound
-        | DomError::SendFailed
+        | DomError::SendFailed(_)
         | DomError::ApprovalRequired { .. }
         | DomError::AttachmentFailed(_) => DelegateErrorKind::CdpUnavailable,
     };
@@ -283,6 +315,16 @@ pub(super) async fn select_or_open_tab(
             "no matching previous delegate session tab found for --continue; start a fresh chat with --new-chat".into(),
         );
     }
+    // Best-effort prune excess historical `/app/<id>` tabs so Brave/Chrome does not
+    // accumulate dozens of heavy Gemini chats and starve new tab rendering.
+    let max_keep =
+        parse_max_gemini_history_tabs(std::env::var("GEMLATCH_MAX_GEMINI_TABS").ok().as_deref());
+    let stale_ids =
+        select_stale_gemini_tab_ids(targets, session.map(|s| s.target_id.as_str()), max_keep);
+    for stale_id in stale_ids {
+        let _ = close_tab(cdp_port, &stale_id, Duration::from_secs(2)).await;
+    }
+
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.
     for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {

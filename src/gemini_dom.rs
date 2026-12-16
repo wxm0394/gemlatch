@@ -18,8 +18,8 @@ pub enum DomError {
     Selectors(String),
     #[error("Gemini Web input box not found or not ready")]
     InputNotFound,
-    #[error("failed to submit prompt in Gemini Web")]
-    SendFailed,
+    #[error("failed to submit prompt in Gemini Web ({0})")]
+    SendFailed(String),
     #[error("Gemini Web is showing an Allow/Deny approval card.")]
     ApprovalRequired {
         url: String,
@@ -483,14 +483,24 @@ async fn send_prompt_with_attempts(
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
 
+    let mut last_clicked_send = false;
     for attempt in 0..attempts {
         probe_unblocked_page(cdp, selectors).await?;
-        let clicked = click_send_button(cdp, selectors).await?;
-        if !clicked {
+        if attempt > 0 && last_clicked_send {
+            // If clicking a matched send button failed to submit on the previous attempt
+            // (e.g. an extension button matched or Angular ignored the synthetic click),
+            // retry with Enter directly instead of repeating the same click.
             cdp.press_key("Enter", "Enter", 13).await?;
+            last_clicked_send = false;
+        } else {
+            let clicked = click_send_button(cdp, selectors).await?;
+            last_clicked_send = clicked;
+            if !clicked {
+                cdp.press_key("Enter", "Enter", 13).await?;
+            }
         }
-        // Poll up to 3s for either Quill clearing the input or Stop button appearing.
-        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // Poll up to 6s for either Quill clearing the input or Stop button appearing.
+        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         while tokio::time::Instant::now() < confirm_deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
             // A lost observation leaves the first submit ambiguous. Propagate it
@@ -505,7 +515,48 @@ async fn send_prompt_with_attempts(
             focus_input(cdp, selectors).await?;
         }
     }
-    Err(DomError::SendFailed)
+    let diag = collect_send_diagnostics(cdp, selectors).await;
+    Err(DomError::SendFailed(diag))
+}
+
+async fn collect_send_diagnostics(cdp: &CdpClient, selectors: &DomSelectors) -> String {
+    let input_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let send_json = serde_json::to_string(&selectors.send_button).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            let inputLen = -1;
+            for (const q of {input_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{
+                        inputLen = (el.innerText || '').trim().length;
+                        break;
+                    }}
+                }}
+                if (inputLen >= 0) break;
+            }}
+            const btns = [];
+            for (const q of {send_json}) {{
+                for (const btn of document.querySelectorAll(q)) {{
+                    if (!isVis(btn)) continue;
+                    const label = (btn.getAttribute('aria-label') || btn.innerText || '').trim().slice(0, 32);
+                    const disabled = !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
+                    btns.push(label + (disabled ? ':disabled' : ':enabled'));
+                    if (btns.length >= 3) break;
+                }}
+                if (btns.length >= 3) break;
+            }}
+            return `input_len=${{inputLen}}, send_btns=[${{btns.join('; ')}}], visibility=${{document.visibilityState || 'unknown'}}, url=${{location.href || ''}}`;
+        }})()"#
+    );
+    match cdp.eval_json(&script).await {
+        Ok(val) => val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("diagnostics_unavailable")
+            .to_owned(),
+        Err(_) => "diagnostics_unavailable".to_owned(),
+    }
 }
 
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
