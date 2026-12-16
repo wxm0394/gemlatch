@@ -817,44 +817,6 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn walk_entry_removed_after_listing_warns_and_leaves_other_entries_readable() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        fs::create_dir(&root).unwrap();
-        let allowlist = temp.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        let removed = root.join("a_removed.rs");
-        fs::write(&removed, "fn removed() {}\n").unwrap();
-        fs::write(root.join("z_valid.rs"), "fn valid() {}\n").unwrap();
-        let entries = walk(tools.root(), tools.sandbox())
-            .build()
-            .skip(1)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(entries.len(), 2);
-        fs::remove_file(&removed).unwrap();
-
-        let mut output = String::new();
-        let readable = entries
-            .iter()
-            .filter_map(|entry| tools.resolve_walk_entry(entry.path(), &mut output))
-            .collect::<Vec<_>>();
-        assert_eq!(readable.len(), 1);
-        assert_eq!(readable[0].display_path, "z_valid.rs");
-        assert!(
-            output.starts_with("[walk warning] a_removed.rs: "),
-            "{output}"
-        );
-    }
-}
-
 fn should_run_ocr(requested: Option<bool>) -> bool {
     if let Some(flag) = requested {
         return flag;
@@ -939,5 +901,43 @@ fn run_local_ocr(path: &Path, cancel: &CancellationToken) -> Result<String, Stri
                 return Err(format!("failed waiting for tesseract: {err}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn walk_entry_removed_after_listing_warns_and_leaves_other_entries_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let removed = root.join("a_removed.rs");
+        fs::write(&removed, "fn removed() {}\n").unwrap();
+        fs::write(root.join("z_valid.rs"), "fn valid() {}\n").unwrap();
+        let entries = walk(tools.root(), tools.sandbox())
+            .build()
+            .skip(1)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        fs::remove_file(&removed).unwrap();
+
+        let mut output = String::new();
+        let readable = entries
+            .iter()
+            .filter_map(|entry| tools.resolve_walk_entry(entry.path(), &mut output))
+            .collect::<Vec<_>>();
+        assert_eq!(readable.len(), 1);
+        assert_eq!(readable[0].display_path, "z_valid.rs");
+        assert!(
+            output.starts_with("[walk warning] a_removed.rs: "),
+            "{output}"
+        );
     }
 }
