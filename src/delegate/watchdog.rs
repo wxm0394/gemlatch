@@ -406,15 +406,14 @@ pub(super) async fn execute_delegate_internal(
     loop {
         let prepared = Box::pin(prepare_delegate(opts.clone())).await?;
         let report = Box::pin(execute_prepared(prepared)).await?;
-        let failover_reason = if report.status == TaskStatus::RateLimited
-            && report.changed_files.is_empty()
-        {
-            Some("rate_limited")
-        } else if is_transient_web_refusal(&report) {
-            Some("transient_web_refusal")
-        } else {
-            None
-        };
+        let failover_reason =
+            if report.status == TaskStatus::RateLimited && report.changed_files.is_empty() {
+                Some("rate_limited")
+            } else if is_transient_web_refusal(&report) {
+                Some("transient_web_refusal")
+            } else {
+                None
+            };
         if let Some(reason) = failover_reason
             && let Some(next_models) =
                 next_failover_candidates(&opts.web_model_candidates, report.web_model.as_deref())
@@ -1768,7 +1767,10 @@ mod tests {
             next_failover_candidates(&pair, None),
             Some(vec!["Hydrogen".into()])
         );
-        assert_eq!(next_failover_candidates(&["Hydrogen".into()], Some("Hydrogen")), None);
+        assert_eq!(
+            next_failover_candidates(&["Hydrogen".into()], Some("Hydrogen")),
+            None
+        );
         assert_eq!(next_failover_candidates(&[], Some("Neon")), None);
     }
 
