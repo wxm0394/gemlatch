@@ -803,4 +803,78 @@ mod optimization_tests {
         assert!(map.contains("src/"), "{resp}");
         assert!(map.contains("app.py"), "{resp}");
     }
+
+    #[test]
+    fn ops_allowlist_example_is_strictly_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        let allowlist = dir.path().join("allowlist.ops.toml");
+        std::fs::write(
+            &allowlist,
+            include_str!("../../examples/allowlist.ops.toml"),
+        )
+        .unwrap();
+
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        assert!(!tools.allow_shell_exec());
+        assert!(tools.task_bus().is_some());
+        assert!(tools.readonly_hints_all());
+        let presets = tools.executor.preset_names();
+        assert!(presets.len() >= 10, "expected ops presets: {presets:?}");
+        for name in &presets {
+            assert!(
+                tools.executor.preset_is_read_only(name),
+                "ops preset '{name}' must be read_only = true"
+            );
+        }
+    }
+
+    #[test]
+    fn get_pending_task_ops_template_preloads_ops_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        let allowlist = dir.path().join("allowlist.ops.toml");
+        std::fs::write(
+            &allowlist,
+            include_str!("../../examples/allowlist.ops.toml"),
+        )
+        .unwrap();
+
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let bus = tools.task_bus().unwrap();
+        let task = bus
+            .submit_task(crate::task_bus::SubmitTaskRequest {
+                prompt: "Investigate failed service".into(),
+                mode: Some("new".into()),
+                constraints: vec![],
+                acceptance_criteria: vec![],
+                acceptance_commands: vec![],
+                acceptance_cwd: None,
+                acceptance_timeout_sec: None,
+                max_acceptance_retries: None,
+                template: Some(crate::task_bus::TaskTemplate::Ops),
+                context_files: vec![],
+                allowed_write_globs: vec![],
+                forbidden_paths: vec![],
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                force: false,
+            })
+            .unwrap();
+
+        let resp = tools.get_pending_task(GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        let val: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let snap = val["ops_snapshot"].as_str().unwrap_or("");
+        assert!(snap.contains("[HOST] os="), "{resp}");
+        assert!(val.get("repo_map").is_none(), "{resp}");
+    }
 }

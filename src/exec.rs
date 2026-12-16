@@ -354,6 +354,16 @@ impl AllowlistExecutor {
         &self.extra_read_roots
     }
 
+    /// Configured preset names in sorted order.
+    pub fn preset_names(&self) -> Vec<String> {
+        self.presets.keys().cloned().collect()
+    }
+
+    /// Whether a configured preset is explicitly marked `read_only = true`.
+    pub fn preset_is_read_only(&self, name: &str) -> bool {
+        self.presets.get(name).is_some_and(|p| p.config.read_only)
+    }
+
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {
         self.prepare(preset, args).map(|_| ())
     }

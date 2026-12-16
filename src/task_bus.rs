@@ -101,11 +101,12 @@ pub enum TaskTemplate {
     Build,
     Test,
     Review,
+    Ops,
 }
 
 impl TaskTemplate {
     pub fn is_read_only(self) -> bool {
-        matches!(self, Self::Recon | Self::Review)
+        matches!(self, Self::Recon | Self::Review | Self::Ops)
     }
 
     pub fn instructions(self) -> &'static str {
@@ -121,6 +122,9 @@ impl TaskTemplate {
             }
             Self::Review => {
                 "TEMPLATE [review]: Strictly read-only review using git_diff/batch_read/code_search. Categorize findings as BLOCKER / WARNING / NIT and conclude with APPROVE or CHANGES_REQUESTED."
+            }
+            Self::Ops => {
+                "TEMPLATE [ops]: Strictly read-only local/Homelab incident triage (do NOT modify files or run mutating commands). Inspect preloaded ops_snapshot and read-only scoped_exec presets only. Return: (1) Symptom & Scope, (2) Confirmed Evidence (exact preset/log lines), (3) Ranked Root-Cause Hypotheses, and (4) Safe Manual Verification/Remediation Commands for the operator."
             }
         }
     }
