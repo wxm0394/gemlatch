@@ -1255,6 +1255,27 @@ impl ApprovalWaitState {
     }
 }
 
+async fn wait_for_termination_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "Ctrl+C",
+                _ = sigterm.recv() => "SIGTERM",
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl+C"
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl+C"
+    }
+}
+
 async fn watchdog_loop(
     mut page: DelegatePage<'_>,
     mut baseline_replies: usize,
@@ -1311,13 +1332,13 @@ async fn watchdog_loop(
             }
         };
         let round = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            sig = wait_for_termination_signal() => {
                 let _ = cancel_remote(page.opts.port, page.task_id, true).await;
                 return Ok(build_final_report(
                     &page.report_context(last_envelope.as_ref()),
                     TaskStatus::Cancelled,
                     None,
-                    Some("Cancelled by Ctrl+C".into()),
+                    Some(format!("Cancelled by {sig}")),
                 ));
             }
             result = async { tokio::try_join!(wait_fut, probe_fut) } => result,
