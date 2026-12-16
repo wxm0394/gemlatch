@@ -126,7 +126,82 @@ impl AgentTools {
         if !inline.is_empty() {
             payload["context"] = inline.into();
         }
+        if let Some(repo_map) = self.build_compact_repo_map() {
+            let (safe_map, hits) = self.redactor.redact_counted(TextKind::Source, &repo_map);
+            count += hits;
+            payload["repo_map"] = safe_map.into();
+        }
         Ok(json_with_count(payload, count))
+    }
+
+    fn build_compact_repo_map(&self) -> Option<String> {
+        if std::env::var("GEMLATCH_PRELOAD_REPO_MAP")
+            .ok()
+            .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        let root = self.sandbox.root();
+        let mut out = String::new();
+        let mut builder = super::helpers::walk(root, &self.sandbox);
+        builder.max_depth(Some(2));
+        out.push_str("[TREE depth=2]\n");
+        let mut entries = 0usize;
+        for entry in builder.build().flatten() {
+            if entry.depth() == 0 {
+                continue;
+            }
+            if entries >= 60 || out.len() >= 1800 {
+                out.push_str("... [tree folded]\n");
+                break;
+            }
+            let is_dir = entry.file_type().is_some_and(|k| k.is_dir());
+            out.push_str(&format!(
+                "{}{}{}\n",
+                "  ".repeat(entry.depth().saturating_sub(1)),
+                entry.file_name().to_string_lossy(),
+                if is_dir { "/" } else { "" }
+            ));
+            entries += 1;
+        }
+        if let Ok(status) = std::process::Command::new("git")
+            .args(["status", "--short"])
+            .current_dir(root)
+            .output()
+            && status.status.success()
+        {
+            let text = String::from_utf8_lossy(&status.stdout);
+            let lines: Vec<&str> = text.lines().take(20).collect();
+            if !lines.is_empty() {
+                out.push_str("[GIT STATUS]\n");
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        if let Ok(log) = std::process::Command::new("git")
+            .args(["log", "-n", "5", "--oneline"])
+            .current_dir(root)
+            .output()
+            && log.status.success()
+        {
+            let text = String::from_utf8_lossy(&log.stdout);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push_str("[RECENT COMMITS]\n");
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        }
+        if entries == 0 && out.len() <= 20 {
+            return None;
+        }
+        Some(crate::guard::truncate_utf8(
+            &out,
+            3072,
+            "\n[repo_map truncated]",
+        ))
     }
 
     pub async fn report_task_done(

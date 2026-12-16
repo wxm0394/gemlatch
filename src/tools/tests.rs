@@ -622,7 +622,8 @@ mod mcp_tests {
 #[cfg(test)]
 mod optimization_tests {
     use crate::tools::{
-        AgentTools, PatchEdit, SafePatchArgs, ToolOptions, tool_definitions_with_options,
+        AgentTools, CodeOutlineArgs, GetPendingTaskArgs, PatchEdit, SafePatchArgs, ToolOptions,
+        tool_definitions_with_options,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -720,5 +721,86 @@ mod optimization_tests {
             std::fs::read_to_string(root.join("note.txt")).unwrap(),
             "after\n"
         );
+    }
+
+    #[test]
+    fn code_outline_supports_python_go_and_cpp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("mod.py"),
+            "class Hero:\n    def strike(self):\n        return 1\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("srv.go"), "package main\nfunc Serve() {}\n").unwrap();
+        std::fs::write(
+            root.join("core.cpp"),
+            "class Unit {\npublic:\n    int hp() { return 10; }\n};\n",
+        )
+        .unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let out = tools.code_outline(CodeOutlineArgs {
+            subpath: None,
+            max_files: Some(20),
+        });
+        assert!(out.contains("mod.py:"), "{out}");
+        assert!(out.contains("class Hero"), "{out}");
+        assert!(out.contains("srv.go:"), "{out}");
+        assert!(out.contains("func Serve()"), "{out}");
+        assert!(out.contains("core.cpp:"), "{out}");
+        assert!(out.contains("class Unit"), "{out}");
+    }
+
+    #[test]
+    fn get_pending_task_preloads_compact_repo_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.py"), "def main():\n    pass\n").unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        let tools = AgentTools::new(&root, &allowlist)
+            .unwrap()
+            .with_delegate(true)
+            .unwrap();
+        let bus = tools.task_bus().unwrap();
+        let task = bus
+            .submit_task(crate::task_bus::SubmitTaskRequest {
+                prompt: "Inspect app".into(),
+                mode: Some("new".into()),
+                constraints: vec![],
+                acceptance_criteria: vec![],
+                acceptance_commands: vec![],
+                acceptance_cwd: None,
+                acceptance_timeout_sec: None,
+                max_acceptance_retries: None,
+                template: None,
+                context_files: vec![],
+                allowed_write_globs: vec![],
+                forbidden_paths: vec![],
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                force: false,
+            })
+            .unwrap();
+
+        let resp = tools.get_pending_task(GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        let val: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let map = val["repo_map"].as_str().unwrap_or("");
+        assert!(map.contains("[TREE depth=2]"), "{resp}");
+        assert!(map.contains("src/"), "{resp}");
+        assert!(map.contains("app.py"), "{resp}");
     }
 }

@@ -316,10 +316,7 @@ impl AgentTools {
             // `dist` is skipped relative to the root that owns the file, so a
             // read root whose own ancestors contain `dist` is not hidden.
             if !entry.file_type().is_some_and(|kind| kind.is_file())
-                || entry
-                    .path()
-                    .extension()
-                    .is_none_or(|ext| !matches!(ext.to_str(), Some("rs" | "ts" | "tsx")))
+                || !crate::symbols::supported(entry.path())
                 || entry.path().to_string_lossy().ends_with(".d.ts")
                 || entry
                     .path()
@@ -369,7 +366,7 @@ impl AgentTools {
                     }
                 }
             } else {
-                signatures = crate::typescript::symbols(&source)
+                signatures = crate::symbols::extract(&safe_path.path, &source)
                     .into_iter()
                     .map(|item| item.outline(true))
                     .collect();
@@ -383,7 +380,7 @@ impl AgentTools {
             count += 1;
         }
         if count == 0 && output.is_empty() {
-            output.push_str("(no Rust/TypeScript/TSX files)\n");
+            output.push_str("(no supported source files)\n");
         }
         let (text, additional) = self.redactor.redact_counted(TextKind::Source, &output);
         Ok(ToolText {
