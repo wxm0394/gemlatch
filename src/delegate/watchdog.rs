@@ -342,11 +342,92 @@ impl PreparedDelegate {
     }
 }
 
+const TRANSIENT_WEB_REFUSAL_MARKERS: &[&str] = &[
+    "having a hard time fulfilling your request",
+    "can i help you with something else instead",
+    "something went wrong",
+    "unable to complete your request",
+    "encountered an error while processing",
+];
+
+fn is_transient_web_refusal(report: &DelegateReport) -> bool {
+    if !report.changed_files.is_empty() {
+        return false;
+    }
+    if !matches!(
+        report.status,
+        TaskStatus::CompletedUnreported | TaskStatus::Failed
+    ) {
+        return false;
+    }
+    let summary_lower = report.summary.to_ascii_lowercase();
+    let excerpt_lower = report
+        .web_reply_excerpt
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    TRANSIENT_WEB_REFUSAL_MARKERS
+        .iter()
+        .any(|marker| summary_lower.contains(marker) || excerpt_lower.contains(marker))
+}
+
+fn next_failover_candidates(
+    candidates: &[String],
+    failed_model: Option<&str>,
+) -> Option<Vec<String>> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let remaining: Vec<String> = if let Some(failed) = failed_model.filter(|m| !m.trim().is_empty())
+    {
+        let filtered: Vec<String> = candidates
+            .iter()
+            .filter(|c| !web_model_matches(Some(failed), c))
+            .cloned()
+            .collect();
+        if filtered.len() < candidates.len() {
+            filtered
+        } else {
+            candidates[1..].to_vec()
+        }
+    } else {
+        candidates[1..].to_vec()
+    };
+    if remaining.is_empty() {
+        None
+    } else {
+        Some(remaining)
+    }
+}
+
 pub(super) async fn execute_delegate_internal(
-    opts: DelegateOptions,
+    mut opts: DelegateOptions,
 ) -> Result<DelegateReport, DelegateError> {
-    let prepared = Box::pin(prepare_delegate(opts)).await?;
-    Box::pin(execute_prepared(prepared)).await
+    loop {
+        let prepared = Box::pin(prepare_delegate(opts.clone())).await?;
+        let report = Box::pin(execute_prepared(prepared)).await?;
+        let failover_reason =
+            if report.status == TaskStatus::RateLimited && report.changed_files.is_empty() {
+                Some("rate_limited")
+            } else if is_transient_web_refusal(&report) {
+                Some("transient_web_refusal")
+            } else {
+                None
+            };
+        if let Some(reason) = failover_reason
+            && let Some(next_models) =
+                next_failover_candidates(&opts.web_model_candidates, report.web_model.as_deref())
+        {
+            eprintln!(
+                "[GemLatch] Model {:?} failed ({reason}); failing over to {:?} in a fresh chat...",
+                report.web_model, next_models
+            );
+            opts.web_model_candidates = next_models;
+            opts.continue_chat = false;
+            continue;
+        }
+        return Ok(report);
+    }
 }
 
 pub(super) async fn prepare_delegate(
@@ -1645,9 +1726,53 @@ async fn finish_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        ApprovalWaitAction, ApprovalWaitState, Duration, HumanBlock, Instant, PageProbe,
-        ReplyStability, desktop_notify_disabled,
+        ApprovalWaitAction, ApprovalWaitState, DelegateReport, Duration, HumanBlock, Instant,
+        PageProbe, ReplyStability, TaskStatus, desktop_notify_disabled, is_transient_web_refusal,
+        next_failover_candidates,
     };
+
+    #[test]
+    fn transient_web_refusal_detects_unmodified_generic_refusals() {
+        let refusal = DelegateReport {
+            status: TaskStatus::CompletedUnreported,
+            web_reply_excerpt: Some(
+                "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(is_transient_web_refusal(&refusal));
+
+        let with_edits = DelegateReport {
+            changed_files: vec!["src/lib.rs".into()],
+            ..refusal.clone()
+        };
+        assert!(!is_transient_web_refusal(&with_edits));
+
+        let completed = DelegateReport {
+            status: TaskStatus::Completed,
+            ..refusal
+        };
+        assert!(!is_transient_web_refusal(&completed));
+    }
+
+    #[test]
+    fn next_failover_candidates_drops_failed_model_and_stops_when_exhausted() {
+        let pair = vec!["Neon".into(), "Hydrogen".into()];
+        assert_eq!(
+            next_failover_candidates(&pair, Some("Gemini 4 Neon")),
+            Some(vec!["Hydrogen".into()])
+        );
+        assert_eq!(
+            next_failover_candidates(&pair, None),
+            Some(vec!["Hydrogen".into()])
+        );
+        assert_eq!(
+            next_failover_candidates(&["Hydrogen".into()], Some("Hydrogen")),
+            None
+        );
+        assert_eq!(next_failover_candidates(&[], Some("Neon")), None);
+    }
 
     #[test]
     fn approval_wait_state_waits_resumes_and_times_out() {
