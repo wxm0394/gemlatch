@@ -314,6 +314,12 @@ pub(super) struct DelegateArgs {
     /// Maximum seconds to wait for a manual Allow click when --wait-for-approval is enabled (default 180).
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
+    /// Cache read-only (recon/review) task results locally for N seconds (env GEMLATCH_CACHE_TTL_SEC; 0 disables).
+    #[arg(long)]
+    pub(super) cache_ttl_sec: Option<u64>,
+    /// Bypass local read-only result cache for this run.
+    #[arg(long)]
+    pub(super) no_cache: bool,
     /// Disable the one-time report_task_done reminder for write tasks.
     #[arg(long)]
     pub(super) no_nudge: bool,
@@ -384,6 +390,15 @@ pub(super) struct DelegateBatchArgs {
     /// Optional TOML file overriding built-in Gemini Web DOM selectors.
     #[arg(long)]
     pub(super) selectors: Option<PathBuf>,
+    /// Resume a previously interrupted batch from its saved checkpoint, skipping already completed items.
+    #[arg(long)]
+    pub(super) resume: bool,
+    /// Default read-only (recon/review) result cache TTL in seconds (env GEMLATCH_CACHE_TTL_SEC; 0 disables).
+    #[arg(long)]
+    pub(super) cache_ttl_sec: Option<u64>,
+    /// Bypass local read-only result cache for all items in this batch.
+    #[arg(long)]
+    pub(super) no_cache: bool,
 }
 
 #[derive(Subcommand)]
