@@ -92,7 +92,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<CodeOutlineArgs>(
                 "code_outline",
-                "Read Rust (.rs) and TypeScript/TSX top-level types, functions, exported function components and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
+                "Read Rust (.rs), TypeScript/TSX (.ts/.tsx), Python (.py), Go (.go), and C/C++ (.c/.h/.cpp/.hpp) top-level types, functions, macros, and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
                 true,
             ),
             definition::<CodeSearchArgs>(

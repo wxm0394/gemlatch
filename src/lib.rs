@@ -17,6 +17,7 @@ pub mod shell;
 pub mod snapshot;
 pub mod state;
 mod symbols;
+mod symbols_multi;
 pub mod task_bus;
 pub mod tools;
 mod typescript;
