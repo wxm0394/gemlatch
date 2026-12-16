@@ -191,8 +191,30 @@ async fn run(cli: Cli) -> AppResult<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
+// Windows gives the main thread a 1 MiB stack (Linux: 8 MiB), and the
+// delegate futures polled via block_on are large enough to overflow it in
+// debug builds ("thread 'main' has overflowed its stack" in the Windows
+// e2e tests). Run the runtime on a thread with a larger stack, and give
+// tokio worker threads the same headroom.
+fn main() {
+    let child = std::thread::Builder::new()
+        .name("gemlatch-main".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+                .expect("failed to build tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("failed to spawn main thread");
+    if child.join().is_err() {
+        std::process::exit(1);
+    }
+}
+
+async fn async_main() {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Wait {

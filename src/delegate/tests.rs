@@ -224,7 +224,6 @@ fn parses_and_clamps_ready_timeout_secs() {
     assert_eq!(parse_ready_timeout_secs(Some("999")), 300);
 }
 
-
 #[test]
 fn health_response_is_busy_checks_task_inflight_and_lease() {
     use super::session::HealthResponse;
@@ -272,7 +271,7 @@ fn health_response_is_busy_checks_task_inflight_and_lease() {
 #[tokio::test]
 async fn wait_for_gateway_idle_polls_health_until_free_or_times_out() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use axum::{Json, Router, routing::get};
@@ -281,13 +280,19 @@ async fn wait_for_gateway_idle_polls_health_until_free_or_times_out() {
 
     let polls = Arc::new(AtomicUsize::new(0));
     let polls_srv = Arc::clone(&polls);
+    let always_busy = Arc::new(AtomicBool::new(false));
+    let always_busy_srv = Arc::clone(&always_busy);
     let app = Router::new().route(
         "/health",
         get(move || {
             let polls = Arc::clone(&polls_srv);
             async move {
                 let n = polls.fetch_add(1, Ordering::SeqCst);
-                let active = if n < 2 { Some("task_active") } else { None };
+                let active = if n < 2 || always_busy_srv.load(Ordering::SeqCst) {
+                    Some("task_active")
+                } else {
+                    None
+                };
                 Json(json!({
                     "status": "ok",
                     "delegate": true,
@@ -321,8 +326,8 @@ async fn wait_for_gateway_idle_polls_health_until_free_or_times_out() {
     assert!(!health.is_busy());
     assert!(polls.load(Ordering::SeqCst) >= 3);
 
-    // Timeout case: reset polls so server stays busy beyond a tiny deadline.
-    polls.store(0, Ordering::SeqCst);
+    // Timeout case: pin the server busy so it cannot free up before the deadline.
+    always_busy.store(true, Ordering::SeqCst);
     let timed_out = wait_for_gateway_idle(
         port,
         Instant::now() + Duration::from_millis(25),
@@ -342,7 +347,11 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
 
     use super::watchdog::prepare_delegate_with_poll_interval;
 
@@ -379,7 +388,11 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
                     let n = hp.fetch_add(1, Ordering::SeqCst);
                     // Busy on initial check and first wait poll, idle from poll #2 onward.
                     let active = if n < 2 { Some("task_prev") } else { None };
-                    let root = if sw.load(Ordering::SeqCst) { ws_b } else { ws_a };
+                    let root = if sw.load(Ordering::SeqCst) {
+                        ws_b
+                    } else {
+                        ws_a
+                    };
                     Json(json!({
                         "status": "ok",
                         "delegate": true,
@@ -399,7 +412,11 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
                 let ws_a = ws_a_g.clone();
                 let ws_b = ws_b_g.clone();
                 async move {
-                    let root = if sw.load(Ordering::SeqCst) { ws_b } else { ws_a };
+                    let root = if sw.load(Ordering::SeqCst) {
+                        ws_b
+                    } else {
+                        ws_a
+                    };
                     Json(json!({
                         "root": root,
                         "read_roots": [],

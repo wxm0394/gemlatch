@@ -142,9 +142,7 @@ fn is_foldable_noise_line(framework: &str, line: &str) -> bool {
                 || line.starts_with("ok  \t")
         }
         "js_test" => {
-            trimmed.starts_with("✓ ")
-                || trimmed.starts_with("√ ")
-                || trimmed.starts_with("PASS ")
+            trimmed.starts_with("✓ ") || trimmed.starts_with("√ ") || trimmed.starts_with("PASS ")
         }
         _ => false,
     }
@@ -282,11 +280,7 @@ pub fn compact_command_output(raw: &str, max_bytes: usize) -> CompactedOutput {
     let compacted = folded_lines > 0 || trimmed;
 
     CompactedOutput {
-        text: if compacted {
-            bounded
-        } else {
-            raw.to_owned()
-        },
+        text: if compacted { bounded } else { raw.to_owned() },
         framework,
         compacted,
         folded_lines,

@@ -650,8 +650,16 @@ mod optimization_tests {
         });
         for tool in &hinted_defs {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], true, "tool {}", tool.name);
-            assert_eq!(wire["annotations"]["destructiveHint"], false, "tool {}", tool.name);
+            assert_eq!(
+                wire["annotations"]["readOnlyHint"], true,
+                "tool {}",
+                tool.name
+            );
+            assert_eq!(
+                wire["annotations"]["destructiveHint"], false,
+                "tool {}",
+                tool.name
+            );
         }
     }
 

@@ -260,7 +260,11 @@ fn select_gemini_probe_tab<'a>(page_targets: &[&'a CdpTarget]) -> Option<&'a Cdp
     page_targets
         .iter()
         .find(|t| session::is_fresh_gemini_app_url(&t.url) || is_specific_gemini_chat_url(&t.url))
-        .or_else(|| page_targets.iter().find(|t| t.url.contains("gemini.google.com")))
+        .or_else(|| {
+            page_targets
+                .iter()
+                .find(|t| t.url.contains("gemini.google.com"))
+        })
         .copied()
 }
 
