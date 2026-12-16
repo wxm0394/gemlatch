@@ -11,7 +11,7 @@ use crate::gemini_dom::{
     ensure_web_model_candidates, extract_nonce_result, parse_sentinel, probe_unblocked_page,
     read_last_reply, send_follow_up, send_prompt, ui_mode_matches, web_model_matches,
 };
-use crate::local_http::{get_json, post_json};
+use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
@@ -37,6 +37,57 @@ use super::{
 };
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
+const BUSY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn is_http_conflict(err: &LocalHttpError) -> bool {
+    matches!(err, LocalHttpError::HttpStatus { status: 409, .. })
+}
+
+pub(super) async fn wait_for_gateway_idle(
+    port: u16,
+    deadline: Instant,
+    poll_interval: Duration,
+    last_409_err: DelegateError,
+) -> Result<HealthResponse, DelegateError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(last_409_err);
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    eprintln!(
+        "[GemLatch] Gateway busy (HTTP 409); waiting in queue until active task finishes (up to {}s remaining)...",
+        remaining.as_secs().max(1)
+    );
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_409_err);
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
+        match get_json::<HealthResponse>(port, "/health", Duration::from_secs(3)).await {
+            Ok(h) if h.status == "ok" => {
+                if !h.is_busy() {
+                    return Ok(h);
+                }
+            }
+            Ok(_) => {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::GatewayUnreachable,
+                    format!("gateway on port {port} is not healthy while waiting in queue"),
+                ));
+            }
+            Err(err) => {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::GatewayUnreachable,
+                    format!(
+                        "cannot reach gateway on 127.0.0.1:{port} while waiting in queue: {err}"
+                    ),
+                ));
+            }
+        }
+    }
+}
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -299,13 +350,49 @@ pub(super) async fn execute_delegate_internal(
 }
 
 pub(super) async fn prepare_delegate(
+    opts: DelegateOptions,
+) -> Result<PreparedDelegate, DelegateError> {
+    prepare_delegate_with_poll_interval(opts, BUSY_POLL_INTERVAL).await
+}
+
+pub(super) async fn prepare_delegate_with_poll_interval(
     mut opts: DelegateOptions,
+    poll_interval: Duration,
 ) -> Result<PreparedDelegate, DelegateError> {
     let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
-    let health =
-        match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3)).await {
+    let canonical_target = if let Some(target_ws) = &opts.workspace {
+        match fs::canonicalize(target_ws) {
+            Ok(p) if p.is_dir() => Some(strip_verbatim_prefix(p)),
+            Ok(p) => {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!("--workspace is not a directory: {}", p.display()),
+                ));
+            }
+            Err(err) => {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!("invalid --workspace {}: {err}", target_ws.display()),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let can_queue = !opts.force && opts.lease_owner.is_none() && opts.wait_if_busy_sec > 0;
+    let queue_deadline = Instant::now() + Duration::from_secs(opts.wait_if_busy_sec);
+    let raw_constraints = opts.constraints.clone();
+    let raw_acceptance_criteria = opts.acceptance_criteria.clone();
+    let raw_review_feedback = opts.review_feedback.clone();
+    let raw_web_model_candidates = opts.web_model_candidates.clone();
+
+    loop {
+        let health = match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3))
+            .await
+        {
             Ok(h) if h.status == "ok" => h,
             Ok(_) => {
                 return Err(DelegateError::new(
@@ -320,178 +407,197 @@ pub(super) async fn prepare_delegate(
                 ));
             }
         };
-    if !health.delegate.unwrap_or(false) {
-        return Err(DelegateError::new(
-            DelegateErrorKind::GatewayUnreachable,
-            format!(
-                "gateway on port {} has delegate disabled; restart with --enable-delegate",
-                opts.port
-            ),
-        ));
-    }
-    let mut workspace_root = health.root.map(PathBuf::from);
-    if let Some(target_ws) = &opts.workspace {
-        let canonical_target = match fs::canonicalize(target_ws) {
-            Ok(p) if p.is_dir() => strip_verbatim_prefix(p),
-            Ok(p) => {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::LocalError,
-                    format!("--workspace is not a directory: {}", p.display()),
-                ));
-            }
-            Err(err) => {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::LocalError,
-                    format!("invalid --workspace {}: {err}", target_ws.display()),
-                ));
-            }
-        };
-        let current_norm = workspace_root
-            .as_deref()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .map(strip_verbatim_prefix);
-        let same = current_norm.as_ref().is_some_and(|cur| {
-            if cfg!(windows) {
-                cur.to_string_lossy()
-                    .eq_ignore_ascii_case(&canonical_target.to_string_lossy())
-            } else {
-                cur == &canonical_target
-            }
-        });
-        if !same {
-            match post_json::<Value>(
-                opts.port,
-                "/local/workspace",
-                &json!({ "root": canonical_target.display().to_string() }),
-                Duration::from_secs(5),
-            )
-            .await
-            {
-                Ok(resp) => {
-                    let new_root = resp
-                        .get("root")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from)
-                        .unwrap_or(canonical_target);
-                    workspace_root = Some(new_root);
-                }
-                Err(err) => {
-                    return Err(classify_http_error(
-                        &err,
-                        &format!(
-                            "failed to switch workspace to {}",
-                            canonical_target.display()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-
-    let workspace_info =
-        get_json::<WorkspaceInfoResponse>(opts.port, "/local/workspace", Duration::from_secs(3))
-            .await;
-    let redactor = match &workspace_info {
-        Ok(info) => info.redactor()?,
-        Err(_) if health.redaction.is_none() => Redactor::default(),
-        Err(err) => {
-            return Err(classify_http_error(
-                err,
-                "failed to fetch gateway redaction policy",
+        if !health.delegate.unwrap_or(false) {
+            return Err(DelegateError::new(
+                DelegateErrorKind::GatewayUnreachable,
+                format!(
+                    "gateway on port {} has delegate disabled; restart with --enable-delegate",
+                    opts.port
+                ),
             ));
         }
-    };
-    redactor.redact_list(TextKind::Source, &mut opts.constraints);
-    redactor.redact_list(TextKind::Source, &mut opts.acceptance_criteria);
-    if let Some(feedback) = &mut opts.review_feedback {
-        *feedback = redactor.redact(TextKind::Source, feedback);
-    }
-    let validated_attachments = if opts.attachments.is_empty() {
-        Vec::new()
-    } else {
-        let ws_info = workspace_info
-            .as_ref()
-            .map_err(|err| classify_http_error(err, "failed to fetch workspace policy"))?;
-        let policy = AttachmentPolicy {
-            workspace_root: PathBuf::from(&ws_info.root),
-            read_roots: ws_info
-                .read_roots
-                .iter()
-                .map(|rr| ReadRootSpec {
-                    alias: Some(rr.alias.clone()),
-                    path: PathBuf::from(&rr.root),
-                })
-                .collect(),
-            protected_paths: ws_info.protected_paths.iter().map(PathBuf::from).collect(),
-            unrestricted_fs: ws_info.unrestricted_fs,
-            attach_any: opts.attach_any,
+        let mut workspace_root = health.root.map(PathBuf::from);
+        if let Some(canonical_target) = &canonical_target {
+            let current_norm = workspace_root
+                .as_deref()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .map(strip_verbatim_prefix);
+            let same = current_norm.as_ref().is_some_and(|cur| {
+                if cfg!(windows) {
+                    cur.to_string_lossy()
+                        .eq_ignore_ascii_case(&canonical_target.to_string_lossy())
+                } else {
+                    cur == canonical_target
+                }
+            });
+            if !same {
+                match post_json::<Value>(
+                    opts.port,
+                    "/local/workspace",
+                    &json!({ "root": canonical_target.display().to_string() }),
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let new_root = resp
+                            .get("root")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| canonical_target.clone());
+                        workspace_root = Some(new_root);
+                    }
+                    Err(err) => {
+                        let classified = classify_http_error(
+                            &err,
+                            &format!(
+                                "failed to switch workspace to {}",
+                                canonical_target.display()
+                            ),
+                        );
+                        if can_queue && is_http_conflict(&err) {
+                            wait_for_gateway_idle(
+                                opts.port,
+                                queue_deadline,
+                                poll_interval,
+                                classified,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        return Err(classified);
+                    }
+                }
+            }
+        }
+
+        let workspace_info = get_json::<WorkspaceInfoResponse>(
+            opts.port,
+            "/local/workspace",
+            Duration::from_secs(3),
+        )
+        .await;
+        let redactor = match &workspace_info {
+            Ok(info) => info.redactor()?,
+            Err(_) if health.redaction.is_none() => Redactor::default(),
+            Err(err) => {
+                return Err(classify_http_error(
+                    err,
+                    "failed to fetch gateway redaction policy",
+                ));
+            }
         };
-        resolve_attachments(&opts.attachments, &policy, &redactor)?
-    };
+        let mut attempt_constraints = raw_constraints.clone();
+        let mut attempt_acceptance_criteria = raw_acceptance_criteria.clone();
+        let mut attempt_review_feedback = raw_review_feedback.clone();
+        redactor.redact_list(TextKind::Source, &mut attempt_constraints);
+        redactor.redact_list(TextKind::Source, &mut attempt_acceptance_criteria);
+        if let Some(feedback) = &mut attempt_review_feedback {
+            *feedback = redactor.redact(TextKind::Source, feedback);
+        }
+        let validated_attachments = if opts.attachments.is_empty() {
+            Vec::new()
+        } else {
+            let ws_info = workspace_info
+                .as_ref()
+                .map_err(|err| classify_http_error(err, "failed to fetch workspace policy"))?;
+            let policy = AttachmentPolicy {
+                workspace_root: PathBuf::from(&ws_info.root),
+                read_roots: ws_info
+                    .read_roots
+                    .iter()
+                    .map(|rr| ReadRootSpec {
+                        alias: Some(rr.alias.clone()),
+                        path: PathBuf::from(&rr.root),
+                    })
+                    .collect(),
+                protected_paths: ws_info.protected_paths.iter().map(PathBuf::from).collect(),
+                unrestricted_fs: ws_info.unrestricted_fs,
+                attach_any: opts.attach_any,
+            };
+            resolve_attachments(&opts.attachments, &policy, &redactor)?
+        };
 
-    super::worker::filter_models(&mut opts, health.redaction.is_some()).await?;
-    let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
+        opts.web_model_candidates = raw_web_model_candidates.clone();
+        super::worker::filter_models(&mut opts, health.redaction.is_some()).await?;
+        let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
+            .await
+            .map_err(|err| {
+                DelegateError::new(
+                    DelegateErrorKind::CdpUnavailable,
+                    format!(
+                        "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
+                        opts.cdp_port, opts.cdp_port
+                    ),
+                )
+            })?;
+
+        let mode = if opts.continue_chat {
+            "continue"
+        } else {
+            "new"
+        };
+        let submitted = match post_json::<SubmitResponse>(
+            opts.port,
+            "/local/tasks",
+            &json!({
+                "prompt": opts.prompt,
+                "mode": mode,
+                "constraints": attempt_constraints,
+                "acceptance_criteria": attempt_acceptance_criteria,
+                "acceptance_commands": opts.acceptance_commands,
+                "acceptance_cwd": opts.acceptance_cwd,
+                "acceptance_timeout_sec": opts.acceptance_timeout_sec,
+                "max_acceptance_retries": opts.max_acceptance_retries,
+                "template": opts.template,
+                "context_files": opts.context_files,
+                "review_feedback": attempt_review_feedback,
+                "batch_id": opts.batch_id,
+                "batch_index": opts.batch_index,
+                "allowed_write_globs": opts.allowed_write_globs,
+                "forbidden_paths": opts.forbidden_paths,
+                "managed": opts.managed,
+                "lease_owner": opts.lease_owner,
+                "workspace_root": workspace_root,
+                "force": opts.force,
+            }),
+            Duration::from_secs(if opts.managed.is_some() { 70 } else { 5 }),
+        )
         .await
-        .map_err(|err| {
-            DelegateError::new(
-                DelegateErrorKind::CdpUnavailable,
-                format!(
-                    "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
-                    opts.cdp_port, opts.cdp_port
-                ),
-            )
-        })?;
+        {
+            Ok(submitted) => submitted,
+            Err(err) => {
+                let classified = classify_http_error(&err, "failed to submit task");
+                if can_queue && is_http_conflict(&err) {
+                    wait_for_gateway_idle(opts.port, queue_deadline, poll_interval, classified)
+                        .await?;
+                    continue;
+                }
+                return Err(classified);
+            }
+        };
 
-    let mode = if opts.continue_chat {
-        "continue"
-    } else {
-        "new"
-    };
-    let submitted = post_json::<SubmitResponse>(
-        opts.port,
-        "/local/tasks",
-        &json!({
-            "prompt": opts.prompt,
-            "mode": mode,
-            "constraints": opts.constraints,
-            "acceptance_criteria": opts.acceptance_criteria,
-            "acceptance_commands": opts.acceptance_commands,
-            "acceptance_cwd": opts.acceptance_cwd,
-            "acceptance_timeout_sec": opts.acceptance_timeout_sec,
-            "max_acceptance_retries": opts.max_acceptance_retries,
-            "template": opts.template,
-            "context_files": opts.context_files,
-            "review_feedback": opts.review_feedback,
-            "batch_id": opts.batch_id,
-            "batch_index": opts.batch_index,
-            "allowed_write_globs": opts.allowed_write_globs,
-            "forbidden_paths": opts.forbidden_paths,
-            "managed": opts.managed,
-            "lease_owner": opts.lease_owner,
-            "workspace_root": workspace_root,
-            "force": opts.force,
-        }),
-        Duration::from_secs(if opts.managed.is_some() { 70 } else { 5 }),
-    )
-    .await
-    .map_err(|err| classify_http_error(&err, "failed to submit task"))?;
-    if let Some(root) = &submitted.root {
-        workspace_root = Some(root.clone());
+        opts.constraints = attempt_constraints;
+        opts.acceptance_criteria = attempt_acceptance_criteria;
+        opts.review_feedback = attempt_review_feedback;
+        if let Some(root) = &submitted.root {
+            workspace_root = Some(root.clone());
+        }
+        if opts.managed.is_some() {
+            opts.workspace = None;
+            opts.persist_session &= submitted.isolation_branch.is_none();
+        }
+        let redaction_policy = workspace_info.ok();
+        return Ok(PreparedDelegate {
+            opts,
+            submitted,
+            workspace_root,
+            validated_attachments,
+            selectors,
+            targets,
+            redaction_policy,
+        });
     }
-    if opts.managed.is_some() {
-        opts.workspace = None;
-        opts.persist_session &= submitted.isolation_branch.is_none();
-    }
-    let redaction_policy = workspace_info.ok();
-    Ok(PreparedDelegate {
-        opts,
-        submitted,
-        workspace_root,
-        validated_attachments,
-        selectors,
-        targets,
-        redaction_policy,
-    })
 }
 
 pub(super) async fn execute_prepared(

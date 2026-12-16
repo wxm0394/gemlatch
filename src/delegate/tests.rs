@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use super::session::{
@@ -222,4 +222,319 @@ fn parses_and_clamps_ready_timeout_secs() {
     assert_eq!(parse_ready_timeout_secs(Some("0")), 1);
     assert_eq!(parse_ready_timeout_secs(Some("45")), 45);
     assert_eq!(parse_ready_timeout_secs(Some("999")), 300);
+}
+
+
+#[test]
+fn health_response_is_busy_checks_task_inflight_and_lease() {
+    use super::session::HealthResponse;
+
+    let idle: HealthResponse = serde_json::from_value(json!({
+        "status": "ok",
+        "delegate": true,
+        "root": "/tmp/ws",
+        "active_task_id": null,
+        "in_flight_calls": 0,
+        "isolation_lease": null
+    }))
+    .unwrap();
+    assert!(!idle.is_busy());
+
+    let with_task: HealthResponse = serde_json::from_value(json!({
+        "status": "ok",
+        "delegate": true,
+        "active_task_id": "task_123",
+        "in_flight_calls": 0
+    }))
+    .unwrap();
+    assert!(with_task.is_busy());
+
+    let with_inflight: HealthResponse = serde_json::from_value(json!({
+        "status": "ok",
+        "delegate": true,
+        "active_task_id": null,
+        "in_flight_calls": 1
+    }))
+    .unwrap();
+    assert!(with_inflight.is_busy());
+
+    let with_lease: HealthResponse = serde_json::from_value(json!({
+        "status": "ok",
+        "delegate": true,
+        "active_task_id": null,
+        "in_flight_calls": 0,
+        "isolation_lease": { "task_id": "task_999" }
+    }))
+    .unwrap();
+    assert!(with_lease.is_busy());
+}
+
+#[tokio::test]
+async fn wait_for_gateway_idle_polls_health_until_free_or_times_out() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use axum::{Json, Router, routing::get};
+
+    use super::watchdog::wait_for_gateway_idle;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_srv = Arc::clone(&polls);
+    let app = Router::new().route(
+        "/health",
+        get(move || {
+            let polls = Arc::clone(&polls_srv);
+            async move {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                let active = if n < 2 { Some("task_active") } else { None };
+                Json(json!({
+                    "status": "ok",
+                    "delegate": true,
+                    "root": "/tmp/ws",
+                    "active_task_id": active,
+                    "in_flight_calls": 0,
+                    "isolation_lease": null
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let err = DelegateError::new(
+        DelegateErrorKind::WorkspaceConflict,
+        "failed to submit task: HTTP 409",
+    );
+    let health = wait_for_gateway_idle(
+        port,
+        Instant::now() + Duration::from_secs(2),
+        Duration::from_millis(15),
+        err.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(!health.is_busy());
+    assert!(polls.load(Ordering::SeqCst) >= 3);
+
+    // Timeout case: reset polls so server stays busy beyond a tiny deadline.
+    polls.store(0, Ordering::SeqCst);
+    let timed_out = wait_for_gateway_idle(
+        port,
+        Instant::now() + Duration::from_millis(25),
+        Duration::from_millis(10),
+        err,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(timed_out.kind, DelegateErrorKind::WorkspaceConflict);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+
+    use super::watchdog::prepare_delegate_with_poll_interval;
+
+    let ws_a = tempfile::tempdir().unwrap();
+    let ws_b = tempfile::tempdir().unwrap();
+    let ws_a_str = ws_a.path().display().to_string();
+    let ws_b_str = ws_b.path().display().to_string();
+
+    let health_polls = Arc::new(AtomicUsize::new(0));
+    let ws_switched = Arc::new(AtomicBool::new(false));
+    let task_attempts = Arc::new(AtomicUsize::new(0));
+
+    let hp = Arc::clone(&health_polls);
+    let sw1 = Arc::clone(&ws_switched);
+    let sw2 = Arc::clone(&ws_switched);
+    let sw3 = Arc::clone(&ws_switched);
+    let ta = Arc::clone(&task_attempts);
+    let ws_a_h = ws_a_str.clone();
+    let ws_b_h = ws_b_str.clone();
+    let ws_a_g = ws_a_str.clone();
+    let ws_b_g = ws_b_str.clone();
+    let ws_b_p = ws_b_str.clone();
+    let ws_b_t = ws_b_str.clone();
+
+    let gateway_app = Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let hp = Arc::clone(&hp);
+                let sw = Arc::clone(&sw1);
+                let ws_a = ws_a_h.clone();
+                let ws_b = ws_b_h.clone();
+                async move {
+                    let n = hp.fetch_add(1, Ordering::SeqCst);
+                    // Busy on initial check and first wait poll, idle from poll #2 onward.
+                    let active = if n < 2 { Some("task_prev") } else { None };
+                    let root = if sw.load(Ordering::SeqCst) { ws_b } else { ws_a };
+                    Json(json!({
+                        "status": "ok",
+                        "delegate": true,
+                        "redaction": false,
+                        "root": root,
+                        "active_task_id": active,
+                        "in_flight_calls": 0,
+                        "isolation_lease": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/local/workspace",
+            get(move || {
+                let sw = Arc::clone(&sw2);
+                let ws_a = ws_a_g.clone();
+                let ws_b = ws_b_g.clone();
+                async move {
+                    let root = if sw.load(Ordering::SeqCst) { ws_b } else { ws_a };
+                    Json(json!({
+                        "root": root,
+                        "read_roots": [],
+                        "protected_paths": [],
+                        "unrestricted_fs": false,
+                        "redaction_enabled": false,
+                        "custom_redaction_patterns": []
+                    }))
+                }
+            })
+            .post(move || {
+                let sw = Arc::clone(&sw3);
+                let ws_b = ws_b_p.clone();
+                let hp_now = Arc::clone(&health_polls);
+                async move {
+                    if hp_now.load(Ordering::SeqCst) < 2 {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": "workspace_busy",
+                                "message": "cannot switch workspace while task task_prev is active",
+                                "active_task_id": "task_prev"
+                            })),
+                        );
+                    }
+                    sw.store(true, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({ "root": ws_b })))
+                }
+            }),
+        )
+        .route("/local/models/cooldowns", get(|| async { Json(json!({})) }))
+        .route(
+            "/local/tasks",
+            post(move || {
+                let ta = Arc::clone(&ta);
+                let ws_b = ws_b_t.clone();
+                async move {
+                    let attempt = ta.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": "workspace_conflict",
+                                "message": "another task briefly held the slot"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "task_id": "task_queued_2",
+                            "seq": 1,
+                            "root": ws_b
+                        })),
+                    )
+                }
+            }),
+        );
+
+    let cdp_app = Router::new().route(
+        "/json/list",
+        get(|| async {
+            Json(json!([{
+                "id": "tab_1",
+                "type": "page",
+                "title": "Google Gemini",
+                "url": "https://gemini.google.com/app",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/tab_1"
+            }]))
+        }),
+    );
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+    let gw_server = tokio::spawn(async move {
+        axum::serve(gw_listener, gateway_app).await.unwrap();
+    });
+
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    let cdp_server = tokio::spawn(async move {
+        axum::serve(cdp_listener, cdp_app).await.unwrap();
+    });
+
+    let opts = DelegateOptions {
+        prompt: "Queued task".into(),
+        constraints: vec![],
+        acceptance_criteria: vec![],
+        acceptance_commands: vec![],
+        acceptance_cwd: None,
+        acceptance_timeout_sec: 180,
+        max_acceptance_retries: 3,
+        template: None,
+        context_files: vec![],
+        attachments: vec![],
+        attach_any: false,
+        review_feedback: None,
+        port: gw_port,
+        cdp_port,
+        mention: None,
+        ui_mode: None,
+        web_model_candidates: vec![],
+        continue_chat: false,
+        force: false,
+        wait_if_busy_sec: 5,
+        timeout_sec: 60,
+        approval_timeout_sec: 60,
+        nudge_once: false,
+        allow_text_sentinel: false,
+        format: OutputFormat::Json,
+        selectors_path: None,
+        workspace: Some(ws_b.path().to_path_buf()),
+        report_path: None,
+        max_stdout_bytes: 16384,
+        cross_review: false,
+        review_model_candidates: vec![],
+        review_timeout_sec: 60,
+        fail_on_review_blocker: false,
+        persist_session: false,
+        batch_id: None,
+        batch_index: None,
+        allowed_write_globs: vec![],
+        forbidden_paths: vec![],
+        managed: None,
+        detach: false,
+        lease_owner: None,
+    };
+
+    let prepared = prepare_delegate_with_poll_interval(opts, Duration::from_millis(15))
+        .await
+        .unwrap();
+    assert_eq!(prepared.submitted.task_id, "task_queued_2");
+    assert!(ws_switched.load(Ordering::SeqCst));
+    assert_eq!(task_attempts.load(Ordering::SeqCst), 2);
+
+    gw_server.abort();
+    cdp_server.abort();
 }

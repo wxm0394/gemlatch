@@ -501,6 +501,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             web_model_candidates: item_models,
             continue_chat,
             force: false,
+            wait_if_busy_sec: super::DEFAULT_WAIT_IF_BUSY_SEC,
             timeout_sec: item
                 .timeout_sec
                 .or(manifest.defaults.timeout_sec)
