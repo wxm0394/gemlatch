@@ -19,8 +19,8 @@ pub use batch::{
     BatchTaskItem, StringOrVec, aggregate_batch_exit_code, batch_exit_code_priority,
     run_delegate_batch, serialize_bounded_batch_json,
 };
-pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use cache::parse_cache_ttl_sec;
+pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use review::{CrossReviewSummary, parse_review_findings};

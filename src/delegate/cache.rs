@@ -266,24 +266,9 @@ mod tests {
             exit_reason: "completed".into(),
             duration_ms: 12345,
             mcp_tool_calls: 4,
-            chat_url: None,
-            ui_mode: None,
             web_model: Some("Neon".into()),
-            report_path: None,
-            acceptance_attempts: 0,
-            last_acceptance_output: None,
             summary: summary.into(),
-            changed_files: vec![],
-            git_diff_stat: String::new(),
-            questions: vec![],
-            blockers: vec![],
-            action_required: None,
-            web_reply_excerpt: None,
-            review: None,
-            isolation_branch: None,
-            isolation_commit: None,
-            patch_path: None,
-            worktree_kept_at: None,
+            ..DelegateReport::default()
         }
     }
 
