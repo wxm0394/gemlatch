@@ -319,14 +319,10 @@ pub(super) async fn select_or_open_tab(
     }
     // Best-effort prune excess historical `/app/<id>` tabs so Brave/Chrome does not
     // accumulate dozens of heavy Gemini chats and starve new tab rendering.
-    let max_keep = parse_max_gemini_history_tabs(
-        std::env::var("GEMLATCH_MAX_GEMINI_TABS").ok().as_deref(),
-    );
-    let stale_ids = select_stale_gemini_tab_ids(
-        targets,
-        session.map(|s| s.target_id.as_str()),
-        max_keep,
-    );
+    let max_keep =
+        parse_max_gemini_history_tabs(std::env::var("GEMLATCH_MAX_GEMINI_TABS").ok().as_deref());
+    let stale_ids =
+        select_stale_gemini_tab_ids(targets, session.map(|s| s.target_id.as_str()), max_keep);
     for stale_id in stale_ids {
         let _ = close_tab(cdp_port, &stale_id, Duration::from_secs(2)).await;
     }

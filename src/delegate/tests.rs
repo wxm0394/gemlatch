@@ -539,7 +539,6 @@ async fn prepare_delegate_queues_on_409_switches_workspace_and_submits() {
     cdp_server.abort();
 }
 
-
 #[test]
 fn select_stale_gemini_tab_ids_prunes_only_excess_history_chats() {
     use super::session::{parse_max_gemini_history_tabs, select_stale_gemini_tab_ids};
