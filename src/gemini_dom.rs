@@ -623,15 +623,16 @@ pub(crate) async fn submit_prepared_prompt(
 ) -> Result<(), DomError> {
     let clicked = click_send_button(cdp, selectors).await?;
     let mut enter_fallback_used = false;
+    let mut second_click_used = false;
     if !clicked {
         cdp.press_key("Enter", "Enter", 13).await?;
         enter_fallback_used = true;
     }
     // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
-    // On freshly opened tabs, `.click()` can return true without triggering Angular's submit
-    // handler; if the prompt is still sitting in the editor after 1.5s, re-focus and press Enter.
+    // On freshly opened Swarm tabs still finishing hydration, retry with focus + Enter at 1.5s
+    // and a second trusted CDP click on the send button at 3.5s before giving up after 10s.
     let started = tokio::time::Instant::now();
-    let confirm_deadline = started + Duration::from_secs(6);
+    let confirm_deadline = started + Duration::from_secs(10);
     let mut last_probe: Option<PageProbe> = None;
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
@@ -641,19 +642,24 @@ pub(crate) async fn submit_prepared_prompt(
         {
             return Ok(());
         }
-        if !enter_fallback_used && started.elapsed() >= Duration::from_millis(1500) {
+        let elapsed = started.elapsed();
+        if !enter_fallback_used && elapsed >= Duration::from_millis(1500) {
             enter_fallback_used = true;
             let _ = cdp.bring_to_front().await;
             let _ = focus_input(cdp, selectors).await;
             let _ = collapse_caret_to_end(cdp, selectors).await;
             let _ = cdp.press_key("Enter", "Enter", 13).await;
+        } else if !second_click_used && elapsed >= Duration::from_millis(3500) {
+            second_click_used = true;
+            let _ = cdp.bring_to_front().await;
+            let _ = click_send_button(cdp, selectors).await;
         }
         last_probe = Some(after);
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let diag = match last_probe {
         Some(after) => format!(
-            " (clicked={clicked}, enter_fallback={enter_fallback_used}, url={}, ready_state={}, input_ready={}, input_empty={}, send_enabled={}, generating={}, replies={}->{})",
+            " (clicked={clicked}, enter_fallback={enter_fallback_used}, second_click={second_click_used}, url={}, ready_state={}, input_ready={}, input_empty={}, send_enabled={}, generating={}, replies={}->{})",
             after.url,
             after.ready_state,
             after.input_ready,
@@ -663,7 +669,9 @@ pub(crate) async fn submit_prepared_prompt(
             before.reply_count,
             after.reply_count
         ),
-        None => format!(" (clicked={clicked}, enter_fallback={enter_fallback_used})"),
+        None => format!(
+            " (clicked={clicked}, enter_fallback={enter_fallback_used}, second_click={second_click_used})"
+        ),
     };
     Err(DomError::SendFailed(diag))
 }
@@ -895,18 +903,41 @@ async fn click_send_button(cdp: &CdpClient, selectors: &DomSelectors) -> Result<
             for (const q of {sel_json}) {{
                 for (const btn of document.querySelectorAll(q)) {{
                     if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
+                        const rect = typeof btn.getBoundingClientRect === 'function'
+                            ? btn.getBoundingClientRect()
+                            : null;
+                        if (rect && rect.width > 0 && rect.height > 0) {{
+                            return {{
+                                found: true,
+                                x: rect.left + rect.width / 2,
+                                y: rect.top + rect.height / 2,
+                            }};
+                        }}
                         btn.click();
-                        return true;
+                        return {{ found: true, clicked: true }};
                     }}
                 }}
             }}
-            return false;
+            return {{ found: false }};
         }})()"#
     );
-    cdp.eval_json(&script)
-        .await?
-        .as_bool()
-        .ok_or_else(|| CdpError::Protocol("invalid send button response".into()).into())
+    let val = cdp.eval_json(&script).await?;
+    if let Some(flag) = val.as_bool() {
+        return Ok(flag);
+    }
+    let Some(found) = val.get("found").and_then(|v| v.as_bool()) else {
+        return Err(CdpError::Protocol("invalid send button response".into()).into());
+    };
+    if !found {
+        return Ok(false);
+    }
+    if let (Some(x), Some(y)) = (
+        val.get("x").and_then(|v| v.as_f64()),
+        val.get("y").and_then(|v| v.as_f64()),
+    ) {
+        cdp.mouse_click(x, y).await?;
+    }
+    Ok(true)
 }
 
 async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {

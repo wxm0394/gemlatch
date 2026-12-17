@@ -1209,12 +1209,12 @@ impl DelegatePage<'_> {
                     }
                 } else if page_interactive {
                     // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
-                    // long after Angular/Quill controls are mounted. Require two consecutive
-                    // responsive probes even when gates are mounted so initial hydration settles
-                    // before dispatching CDP mouse clicks.
+                    // long after Angular/Quill controls are mounted. Require five consecutive
+                    // responsive probes (~2s) even when gates are mounted so Angular submit
+                    // handlers finish hydrating on freshly opened Swarm tabs before dispatching.
                     interactive_ready_streak = interactive_ready_streak.saturating_add(1);
                     let interactive_ok =
-                        interactive_ready_streak >= 2 && (!has_gates || gates_mounted);
+                        interactive_ready_streak >= 5 && (!has_gates || gates_mounted);
                     if interactive_ok {
                         let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
