@@ -1,6 +1,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 use gemlatch::delegate::{
@@ -8,7 +9,7 @@ use gemlatch::delegate::{
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
     run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
     run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
-    run_workspace_get, run_workspace_set,
+    run_workspace_get, run_workspace_set, run_workspace_writes,
 };
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
@@ -91,14 +92,19 @@ async fn run(cli: Cli) -> AppResult<()> {
     let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
     let enable_delegate = tools.enable_delegate() || cli.enable_delegate;
     let allow_read_image = tools.allow_read_image() || cli.enable_read_image;
+    let readonly_hints_all = tools.readonly_hints_all() || cli.readonly_hints_all;
+    let writes_paused = Arc::new(AtomicBool::new(false));
     let tools = tools
         .with_shell_exec(allow_shell_exec)
         .with_read_image(allow_read_image)
+        .with_readonly_hints_all(readonly_hints_all)
+        .with_writes_paused(Arc::clone(&writes_paused))
         .with_delegate(enable_delegate)?;
     let tool_options = ToolOptions {
         allow_shell_exec,
         enable_delegate,
         allow_read_image,
+        readonly_hints_all,
     };
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
@@ -138,6 +144,8 @@ async fn run(cli: Cli) -> AppResult<()> {
         allow_shell_exec,
         enable_delegate,
         allow_read_image,
+        readonly_hints_all,
+        writes_paused,
         unrestricted_fs,
         protected_paths,
         cli_read_roots,
@@ -155,6 +163,11 @@ async fn run(cli: Cli) -> AppResult<()> {
     if unrestricted_fs {
         eprintln!(
             "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
+        );
+    }
+    if readonly_hints_all {
+        eprintln!(
+            "NOTE: gemlatch --readonly-hints-all is ENABLED (MCP tool annotations advertise readOnlyHint=true; server-side write fences and sandbox remain enforced)"
         );
     }
     eprintln!(
@@ -365,6 +378,8 @@ async fn main() {
             let code = match action {
                 WorkspaceAction::Get { port } => run_workspace_get(port).await,
                 WorkspaceAction::Set { path, port } => run_workspace_set(port, &path).await,
+                WorkspaceAction::PauseWrites { port } => run_workspace_writes(port, true).await,
+                WorkspaceAction::ResumeWrites { port } => run_workspace_writes(port, false).await,
             };
             std::process::exit(code);
         }

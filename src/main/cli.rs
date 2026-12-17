@@ -46,6 +46,11 @@ pub(super) struct Cli {
     /// Opt into the `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images. Off by default.
     #[arg(long)]
     pub(super) enable_read_image: bool,
+    /// Opt-in: annotate mutating MCP tools with readOnlyHint=true / destructiveHint=false
+    /// to reduce repeated Allow/Deny confirmation popups in Gemini Web. Server-side
+    /// security boundaries remain strictly enforced. Off by default.
+    #[arg(long)]
+    pub(super) readonly_hints_all: bool,
     /// Repeatable extra read-only root directory for `read_image` (`DIR` or `alias=DIR`).
     #[arg(long = "read-root", value_name = "DIR_OR_ALIAS_EQ_DIR")]
     pub(super) read_roots: Vec<String>,
@@ -193,6 +198,16 @@ pub(super) enum WorkspaceAction {
     /// Hot-switch the gateway workspace root when no task or write is active.
     Set {
         path: PathBuf,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Temporarily lock all mutating tools (safe_patch, scoped_exec, shell_exec, rollback_last) while keeping read-only tools active.
+    PauseWrites {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Re-enable mutating tools after `pause-writes`.
+    ResumeWrites {
         #[arg(long, default_value_t = 3006)]
         port: u16,
     },

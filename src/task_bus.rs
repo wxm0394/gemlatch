@@ -20,6 +20,16 @@ use crate::write_fence::WriteFence;
 
 const TASKS_PATH: &str = ".mcp-trash/tasks.json";
 const MAX_TASK_HISTORY: usize = 20;
+const DEFAULT_STALE_TASK_SEC: u64 = 180;
+
+pub fn parse_stale_task_sec(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STALE_TASK_SEC)
+}
+
+fn configured_stale_task_sec() -> u64 {
+    parse_stale_task_sec(std::env::var("GEMLATCH_STALE_TASK_SEC").ok().as_deref())
+}
 const MAX_RECENT_TOOLS: usize = 16;
 const MAX_REPORT_SUMMARY_BYTES: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -109,11 +119,12 @@ pub enum TaskTemplate {
     Build,
     Test,
     Review,
+    Ops,
 }
 
 impl TaskTemplate {
     pub fn is_read_only(self) -> bool {
-        matches!(self, Self::Recon | Self::Review)
+        matches!(self, Self::Recon | Self::Review | Self::Ops)
     }
 
     pub fn instructions(self) -> &'static str {
@@ -129,6 +140,9 @@ impl TaskTemplate {
             }
             Self::Review => {
                 "TEMPLATE [review]: Strictly read-only review using git_diff/batch_read/code_search. Categorize findings as BLOCKER / WARNING / NIT and conclude with APPROVE or CHANGES_REQUESTED."
+            }
+            Self::Ops => {
+                "TEMPLATE [ops]: Strictly read-only local/Homelab incident triage (do NOT modify files or run mutating commands). Inspect preloaded ops_snapshot and read-only tools only. Return: (1) Symptom & Scope, (2) Confirmed Evidence, (3) Ranked Root-Cause Hypotheses, and (4) Safe Manual Verification/Remediation Commands for the operator."
             }
         }
     }
@@ -804,7 +818,8 @@ impl TaskBus {
             })?;
         }
         let _writer = self.writer.lock().expect("task writer mutex poisoned");
-        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.reap_stale_locked(&mut guard, configured_stale_task_sec());
         let mut next_data = guard.data.clone();
         let timestamp = now();
         let mut next_seq = guard.seq;
@@ -1531,8 +1546,58 @@ impl TaskBus {
         heartbeat.recent_tools.drain(..excess);
     }
 
+    fn reap_stale_locked(&self, guard: &mut BusState, stale_sec: u64) -> Vec<String> {
+        if stale_sec == 0 || guard.heartbeat.in_flight_calls > 0 {
+            return Vec::new();
+        }
+        let heartbeat_ts = guard
+            .heartbeat
+            .last_activity_at
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let now_utc = Utc::now();
+        let timestamp = now();
+        let mut reaped = Vec::new();
+        for task in guard.data.tasks.iter_mut() {
+            if task.status.is_terminal() {
+                continue;
+            }
+            let Some(task_ts) = chrono::DateTime::parse_from_rfc3339(&task.updated_at)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            let latest_ts = match heartbeat_ts {
+                Some(hb) if hb > task_ts => hb,
+                _ => task_ts,
+            };
+            let idle_secs = now_utc.signed_duration_since(latest_ts).num_seconds();
+            if idle_secs < stale_sec as i64 {
+                continue;
+            }
+            guard.seq = guard.seq.saturating_add(1);
+            task.status = TaskStatus::TimedOut;
+            task.updated_at = timestamp.clone();
+            task.completed_at = Some(timestamp.clone());
+            task.seq = guard.seq;
+            eprintln!(
+                "[GemLatch] Auto-reaped stale zombie task {} (idle {idle_secs}s >= {stale_sec}s, in_flight_calls=0)",
+                task.task_id
+            );
+            reaped.push(task.task_id.clone());
+        }
+        if !reaped.is_empty() {
+            let _ = self.persist(&mut guard.data);
+            self.notify_tx.send_replace(guard.seq);
+        }
+        reaped
+    }
+
     pub fn active_task_id(&self) -> Option<String> {
-        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.reap_stale_locked(&mut guard, configured_stale_task_sec());
         guard
             .data
             .tasks
@@ -1543,7 +1608,8 @@ impl TaskBus {
     }
 
     pub fn active_task_ids(&self) -> Vec<String> {
-        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.reap_stale_locked(&mut guard, configured_stale_task_sec());
         guard
             .data
             .tasks
@@ -1554,7 +1620,8 @@ impl TaskBus {
     }
 
     pub fn active_task_count(&self) -> usize {
-        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.reap_stale_locked(&mut guard, configured_stale_task_sec());
         guard
             .data
             .tasks

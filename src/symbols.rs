@@ -41,7 +41,20 @@ pub(crate) fn hash(bytes: impl AsRef<[u8]>) -> [u8; 32] {
 pub(crate) fn supported(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
-        Some("rs" | "ts" | "tsx")
+        Some(
+            "rs" | "ts"
+                | "tsx"
+                | "py"
+                | "go"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hpp"
+                | "hh"
+                | "hxx"
+        )
     )
 }
 
@@ -51,6 +64,11 @@ pub(crate) fn extract(path: &Path, source: &str) -> Option<Vec<Symbol>> {
             .map(|ast| rust_symbols(&ast.items))
             .ok(),
         Some("ts" | "tsx") => Some(crate::typescript::symbols(source)),
+        Some("py") => Some(crate::symbols_multi::python_symbols(source)),
+        Some("go") => Some(crate::symbols_multi::go_symbols(source)),
+        Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => {
+            Some(crate::symbols_multi::cpp_symbols(source))
+        }
         _ => Some(Vec::new()),
     }
 }

@@ -601,6 +601,30 @@ pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
     }
 }
 
+pub async fn run_workspace_writes(port: u16, paused: bool) -> i32 {
+    match post_json::<Value>(
+        port,
+        "/local/writes",
+        &serde_json::json!({ "paused": paused }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(body) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string())
+            );
+            0
+        }
+        Err(err) => {
+            let cmd = if paused { "pause-writes" } else { "resume-writes" };
+            eprintln!("gemlatch workspace {cmd}: {err}");
+            1
+        }
+    }
+}
+
 pub async fn run_workspace_get(port: u16) -> i32 {
     match get_json::<Value>(port, "/local/workspace", Duration::from_secs(5)).await {
         Ok(val) => {

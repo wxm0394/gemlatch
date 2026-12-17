@@ -245,7 +245,8 @@ mod mcp_tests {
                         preset: "cargo_check".into(),
                         args: None,
                         timeout_ms: None,
-                    },
+                    compact: None,
+                },
                     cancel.clone(),
                 )
                 .await;
@@ -258,7 +259,8 @@ mod mcp_tests {
                         subpath: None,
                         shell: None,
                         timeout_ms: None,
-                    },
+                    compact: None,
+                },
                     cancel.clone(),
                 )
                 .await;
@@ -665,7 +667,8 @@ mod mcp_tests {
             allow_shell_exec: false,
             enable_delegate: false,
             allow_read_image: true,
-        });
+                readonly_hints_all: false,
+            });
         let read_image_def = enabled_defs
             .iter()
             .find(|t| t.name == "read_image")
@@ -774,7 +777,8 @@ mod mcp_tests {
                     ReadImageArgs {
                         path: file.into(),
                         max_bytes: None,
-                    },
+                    ocr: None,
+                },
                     &cancel,
                 )
                 .unwrap();
@@ -805,7 +809,8 @@ mod mcp_tests {
                     ReadImageArgs {
                         path: bad.into(),
                         max_bytes: None,
-                    },
+                    ocr: None,
+                },
                     &cancel,
                 )
                 .is_err(),
@@ -819,6 +824,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "base.jpg".into(),
                     max_bytes: Some(0),
+                    ocr: None,
                 },
                 &cancel,
             )
@@ -829,6 +835,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "base.jpg".into(),
                     max_bytes: Some(8 * 1024 * 1024 + 1),
+                    ocr: None,
                 },
                 &cancel,
             )
@@ -839,6 +846,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "big.png".into(),
                     max_bytes: Some(1024),
+                    ocr: None,
                 },
                 &cancel,
             )
@@ -898,7 +906,8 @@ mod mcp_tests {
             allow_shell_exec: true,
             enable_delegate: true,
             allow_read_image: true,
-        });
+                readonly_hints_all: false,
+            });
         assert!(!defs.is_empty());
         for tool in &defs {
             let props = tool
@@ -982,6 +991,7 @@ mod mcp_tests {
                 allow_shell_exec: false,
                 enable_delegate: true,
                 allow_read_image: false,
+                readonly_hints_all: false,
             },
         );
         let cancel = CancellationToken::new();

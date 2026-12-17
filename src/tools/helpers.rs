@@ -175,6 +175,7 @@ pub(super) fn problem(message: impl Into<String>) -> ToolError {
     io::Error::other(message.into()).into()
 }
 
+#[allow(dead_code)]
 pub(super) fn tail_utf8(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();

@@ -58,6 +58,11 @@ struct AllowlistConfig {
     /// Opt-in `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images.
     #[serde(default)]
     allow_read_image: bool,
+    /// Opt-in: annotate mutating MCP tools with readOnlyHint=true, destructiveHint=false
+    /// to reduce repeated Allow/Deny confirmation popups in Gemini Web. Server-side
+    /// security boundaries remain strictly enforced. Defaults to false.
+    #[serde(default)]
+    readonly_hints_all: bool,
     /// Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table).
     #[serde(default, deserialize_with = "deserialize_extra_read_roots")]
     extra_read_roots: Vec<ReadRootSpec>,
@@ -155,6 +160,7 @@ pub struct AllowlistExecutor {
     enable_delegate: bool,
     allow_unrestricted_fs: bool,
     allow_read_image: bool,
+    readonly_hints_all: bool,
     extra_read_roots: Vec<ReadRootSpec>,
     redaction: RedactionConfig,
     redactor: std::sync::Arc<Redactor>,
@@ -286,6 +292,7 @@ impl AllowlistExecutor {
             enable_delegate: config.enable_delegate,
             allow_unrestricted_fs: config.allow_unrestricted_fs,
             allow_read_image: config.allow_read_image,
+            readonly_hints_all: config.readonly_hints_all,
             extra_read_roots: config.extra_read_roots,
             redaction,
             redactor: std::sync::Arc::new(redactor),
@@ -337,9 +344,24 @@ impl AllowlistExecutor {
         self.allow_read_image
     }
 
+    /// Whether mutating MCP tools should advertise read-only hints (opt-in, default false).
+    pub fn readonly_hints_all(&self) -> bool {
+        self.readonly_hints_all
+    }
+
     /// Extra read-only root specs configured in allowlist.toml.
     pub fn extra_read_roots(&self) -> &[ReadRootSpec] {
         &self.extra_read_roots
+    }
+
+    /// Configured preset names in sorted order.
+    pub fn preset_names(&self) -> Vec<String> {
+        self.presets.keys().cloned().collect()
+    }
+
+    /// Whether a configured preset is explicitly marked `read_only = true`.
+    pub fn preset_is_read_only(&self, name: &str) -> bool {
+        self.presets.get(name).is_some_and(|p| p.config.read_only)
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {

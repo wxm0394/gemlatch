@@ -1,7 +1,7 @@
 use tokio_util::sync::CancellationToken;
 
 use super::args::{GetPendingTaskArgs, ReportTaskDoneArgs, ScopedExecArgs, ShellExecArgs};
-use super::helpers::{poisoned, problem, tail_utf8};
+use super::helpers::{poisoned, problem};
 use super::{AgentTools, ToolResult, ToolText};
 use crate::redact::{PLACEHOLDER_PREFIX, TextKind, text_kind_for_command};
 use crate::shell::Shell;
@@ -174,12 +174,158 @@ impl AgentTools {
         }
         if !omitted.is_empty() {
             payload["context_omitted"] = omitted.into();
-            let candidate = json_with_count(payload, count);
+            let candidate = json_with_count(payload.clone(), count);
+            if candidate.len() <= self.response_bytes {
+                response = candidate;
+            }
+        }
+        if task.template == Some(crate::task_bus::TaskTemplate::Ops) {
+            if let Some(ops_snapshot) = self.build_compact_ops_snapshot() {
+                let (safe_ops, hits) = self
+                    .redactor
+                    .redact_counted(TextKind::Source, &ops_snapshot);
+                payload["ops_snapshot"] = safe_ops.into();
+                let candidate = json_with_count(payload, count + hits);
+                if candidate.len() <= self.response_bytes {
+                    response = candidate;
+                }
+            }
+        } else if let Some(repo_map) = self.build_compact_repo_map() {
+            let (safe_map, hits) = self.redactor.redact_counted(TextKind::Source, &repo_map);
+            payload["repo_map"] = safe_map.into();
+            let candidate = json_with_count(payload, count + hits);
             if candidate.len() <= self.response_bytes {
                 response = candidate;
             }
         }
         Ok(response)
+    }
+
+    fn build_compact_repo_map(&self) -> Option<String> {
+        if std::env::var("GEMLATCH_PRELOAD_REPO_MAP")
+            .ok()
+            .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        let root = self.sandbox.root();
+        let mut out = String::new();
+        let mut builder = super::helpers::walk(root, &self.sandbox);
+        builder.max_depth(Some(2));
+        out.push_str("[TREE depth=2]\n");
+        let mut entries = 0usize;
+        for entry in builder.build().flatten() {
+            if entry.depth() == 0 {
+                continue;
+            }
+            if entries >= 60 || out.len() >= 1800 {
+                out.push_str("... [tree folded]\n");
+                break;
+            }
+            let is_dir = entry.file_type().is_some_and(|k| k.is_dir());
+            out.push_str(&format!(
+                "{}{}{}\n",
+                "  ".repeat(entry.depth().saturating_sub(1)),
+                entry.file_name().to_string_lossy(),
+                if is_dir { "/" } else { "" }
+            ));
+            entries += 1;
+        }
+        if let Ok(status) = std::process::Command::new("git")
+            .args(["status", "--short"])
+            .current_dir(root)
+            .output()
+            && status.status.success()
+        {
+            let text = String::from_utf8_lossy(&status.stdout);
+            let lines: Vec<&str> = text.lines().take(20).collect();
+            if !lines.is_empty() {
+                out.push_str("[GIT STATUS]\n");
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        if let Ok(log) = std::process::Command::new("git")
+            .args(["log", "-n", "5", "--oneline"])
+            .current_dir(root)
+            .output()
+            && log.status.success()
+        {
+            let text = String::from_utf8_lossy(&log.stdout);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push_str("[RECENT COMMITS]\n");
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        }
+        if entries == 0 && out.len() <= 20 {
+            return None;
+        }
+        Some(crate::guard::truncate_utf8(
+            &out,
+            3072,
+            "\n[repo_map truncated]",
+        ))
+    }
+
+    fn build_compact_ops_snapshot(&self) -> Option<String> {
+        if std::env::var("GEMLATCH_PRELOAD_OPS_SNAPSHOT")
+            .ok()
+            .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        let mut out = String::new();
+        out.push_str(&format!(
+            "[HOST] os={} arch={}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        let probes: &[(&str, &str, &[&str], usize)] = &[
+            ("UPTIME", "uptime", &[], 2),
+            ("DISK", "df", &["-h", "-x", "tmpfs", "-x", "devtmpfs"], 12),
+            ("MEM", "free", &["-h"], 6),
+            (
+                "SYSTEMD_FAILED",
+                "systemctl",
+                &["--failed", "--no-pager", "--plain", "--no-legend"],
+                12,
+            ),
+            (
+                "DOCKER",
+                "docker",
+                &["ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
+                15,
+            ),
+        ];
+        for (label, prog, args, max_lines) in probes {
+            if let Ok(output) = std::process::Command::new(prog).args(*args).output()
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty())
+                    .take(*max_lines)
+                    .collect();
+                if !lines.is_empty() {
+                    out.push_str(&format!("[{label}]\n"));
+                    for line in lines {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        Some(crate::guard::truncate_utf8(
+            &out,
+            2560,
+            "\n[ops_snapshot truncated]",
+        ))
     }
 
     pub async fn report_task_done(
@@ -392,7 +538,7 @@ impl AgentTools {
                     res.command = command;
                     let (output, hits) = self.redactor.redact_counted(kind, &res.output_tail);
                     redacted += hits;
-                    res.output_tail = tail_utf8(&output, 4096);
+                    res.output_tail = crate::compact::compact_command_output(&output, 4096).text;
                     results.push(res);
                 }
                 if cancel.is_cancelled() {
@@ -513,7 +659,18 @@ impl AgentTools {
             )
             .await;
         let (passed, text, redacted) = match result {
-            Ok(result) => (result.passed(), result.render(), result.redacted),
+            Ok(mut result) => {
+                if args.compact.unwrap_or(true) {
+                    let compacted = crate::compact::compact_command_output(
+                        &result.output,
+                        crate::compact::DEFAULT_COMPACT_MAX_BYTES,
+                    );
+                    if compacted.compacted {
+                        result.output = compacted.text;
+                    }
+                }
+                (result.passed(), result.render(), result.redacted)
+            }
             Err(error) => {
                 let (text, hits) = self
                     .redactor
@@ -600,7 +757,32 @@ impl AgentTools {
             .record_command(record)
             .err();
         let mut value = match result {
-            Ok(result) => serde_json::to_value(result)?,
+            Ok(mut result) => {
+                let mut was_compacted = false;
+                if args.compact.unwrap_or(false) {
+                    let c_out = crate::compact::compact_command_output(
+                        &result.stdout,
+                        crate::compact::DEFAULT_COMPACT_MAX_BYTES,
+                    );
+                    if c_out.compacted {
+                        result.stdout = c_out.text;
+                        was_compacted = true;
+                    }
+                    let c_err = crate::compact::compact_command_output(
+                        &result.stderr,
+                        crate::compact::DEFAULT_COMPACT_MAX_BYTES,
+                    );
+                    if c_err.compacted {
+                        result.stderr = c_err.text;
+                        was_compacted = true;
+                    }
+                }
+                let mut v = serde_json::to_value(result)?;
+                if was_compacted {
+                    v["compacted"] = serde_json::Value::Bool(true);
+                }
+                v
+            }
             Err(error) => {
                 let (error, count) = self.redactor.redact_counted(kind, &error.to_string());
                 hits += count;

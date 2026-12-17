@@ -1,0 +1,113 @@
+# Read-only Linux / Homelab Incident Triage allowlist for GemLatch.
+#
+# Every preset in this file is strictly read-only (`read_only = true`),
+# `allow_shell_exec` stays disabled, `forbidden_paths = ["**"]` blocks all
+# `safe_patch` file mutations, and `[redaction]` masks tokens/keys/credentials
+# before any command output leaves the host.
+#
+# Usage:
+#   gemlatch --root /tmp/ops-triage --allowlist ~/gemlatch/examples/allowlist.ops.toml \
+#     --enable-delegate --port 3006
+#   ~/gemlatch/examples/ops-triage.sh "为什么 nginx 起不来？顺便查一下 80/443 端口占用"
+
+max_timeout_ms = 18000
+max_response_bytes = 98304
+allow_shell_exec = false
+enable_delegate = true
+allow_unrestricted_fs = false
+allow_read_image = true
+readonly_hints_all = true
+
+# Belt-and-suspenders write fence: forbid every path under safe_patch.
+allowed_write_globs = []
+forbidden_paths = ["**"]
+
+[redaction]
+enabled = true
+block_sensitive_files = true
+extra_patterns = [
+    "(?i)(authorization\\s*:\\s*bearer\\s+)[^\\s\"']+",
+    "(?i)(tskey-[a-z0-9-]+)",
+    "://[^\\s:/@]+:[^\\s/@]+@",
+]
+
+[presets.sys_uptime]
+read_only = true
+program = "uptime"
+fixed_args = []
+allow_extra_args = false
+
+[presets.disk_usage]
+read_only = true
+program = "df"
+fixed_args = ["-h", "-x", "tmpfs", "-x", "devtmpfs"]
+allow_extra_args = false
+
+[presets.mem_usage]
+read_only = true
+program = "free"
+fixed_args = ["-h"]
+allow_extra_args = false
+
+[presets.systemd_failed]
+read_only = true
+program = "systemctl"
+fixed_args = ["--failed", "--no-pager", "--plain"]
+allow_extra_args = false
+
+[presets.systemd_status]
+read_only = true
+program = "systemctl"
+fixed_args = ["status", "--no-pager", "-n", "30"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.@-]+$"
+
+[presets.journal_recent]
+read_only = true
+program = "journalctl"
+fixed_args = ["--no-pager", "-n", "120", "-p", "warning..emerg"]
+allow_extra_args = false
+
+[presets.journal_unit]
+read_only = true
+program = "journalctl"
+fixed_args = ["--no-pager", "-n", "120", "-u"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.@-]+$"
+
+[presets.docker_ps]
+read_only = true
+program = "docker"
+fixed_args = ["ps", "-a", "--format", "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"]
+allow_extra_args = false
+
+[presets.docker_logs]
+read_only = true
+program = "docker"
+fixed_args = ["logs", "--tail", "120"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.-]+$"
+
+[presets.net_listeners]
+read_only = true
+program = "ss"
+fixed_args = ["-tulnp"]
+allow_extra_args = false
+
+[presets.process_top]
+read_only = true
+program = "ps"
+fixed_args = ["-eo", "pid,ppid,user,%cpu,%mem,stat,comm", "--sort=-%cpu"]
+allow_extra_args = false
+
+[presets.dmesg_errors]
+read_only = true
+program = "dmesg"
+fixed_args = ["-T", "--level=err,crit,alert,emerg"]
+allow_extra_args = false
+
+[presets.tailscale_status]
+read_only = true
+program = "tailscale"
+fixed_args = ["status"]
+allow_extra_args = false

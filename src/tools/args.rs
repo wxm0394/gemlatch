@@ -50,6 +50,11 @@ pub struct ReadImageArgs {
     pub path: String,
     /// Maximum image bytes to read (default 2 MiB, hard cap 8 MiB).
     pub max_bytes: Option<usize>,
+    /// Run local offline OCR (`tesseract`) and append redacted text to the response
+    /// (useful for clients like Gemini Web that strip MCP image blocks). Defaults to false
+    /// unless `GEMLATCH_AUTO_OCR=1` is set.
+    #[serde(default)]
+    pub ocr: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -79,6 +84,10 @@ pub struct ScopedExecArgs {
     pub preset: String,
     pub args: Option<Vec<String>>,
     pub timeout_ms: Option<u64>,
+    /// Compact noisy build/test output (cargo/pytest/go/jest/tsc) by folding passing/progress
+    /// lines while preserving errors and summaries. Defaults to true.
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -93,6 +102,10 @@ pub struct ShellExecArgs {
     pub shell: Option<Shell>,
     /// Default 60000; values above 300000 are capped; zero is rejected.
     pub timeout_ms: Option<u64>,
+    /// Compact noisy build/test output in stdout/stderr by folding passing/progress lines
+    /// while preserving errors and summaries. Defaults to false.
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]

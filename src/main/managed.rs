@@ -1865,6 +1865,8 @@ mod recovery_tests {
             allow_shell_exec: false,
             enable_delegate: true,
             allow_read_image: false,
+            readonly_hints_all: false,
+            writes_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unrestricted_fs: false,
             protected_paths: vec![],
             cli_read_roots: vec![],
@@ -2440,6 +2442,7 @@ mod recovery_tests {
                 allow_shell_exec: false,
                 enable_delegate: true,
                 allow_read_image: false,
+                readonly_hints_all: false,
             },
         );
         let manager = Arc::new(manager);
@@ -2537,6 +2540,7 @@ mod recovery_tests {
                 allow_shell_exec: false,
                 enable_delegate: true,
                 allow_read_image: false,
+                readonly_hints_all: false,
             },
         );
         let manager = Arc::new(manager);

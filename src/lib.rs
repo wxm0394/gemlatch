@@ -1,6 +1,7 @@
 pub mod budgets;
 pub mod cdp;
 pub mod clock;
+pub mod compact;
 pub mod delegate;
 pub mod exec;
 pub mod gemini_dom;
@@ -20,6 +21,7 @@ pub mod shell;
 pub mod snapshot;
 pub mod state;
 mod symbols;
+mod symbols_multi;
 pub mod task_bus;
 pub mod tools;
 mod typescript;
