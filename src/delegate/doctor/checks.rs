@@ -35,6 +35,24 @@ pub(super) fn build_doctor_report(
         health_res.as_ref().ok(),
     );
     let mut checks = vec![gateway, tunnel_check(tunnel_res.as_ref()), delegate];
+    if let Ok(health) = &health_res {
+        let pending = health.snapshot_recovery.as_ref().is_some_and(|v| {
+            v.get("error").is_some()
+                || v.get("pending")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        });
+        if pending
+            || health
+                .managed_recovery
+                .as_ref()
+                .is_some_and(|v| !v.is_null())
+            || health.lease_error.is_some()
+        {
+            checks.push(check("recovery", Fail, format!("managed={:?}; snapshots={:?}; lease={:?}", health.managed_recovery, health.snapshot_recovery, health.lease_error),
+                Some("Inspect /health recovery records. Retry rollback_last with the recorded snapshot ID; for retained worktrees preserve the raw artifacts and stop the identified worker before retrying recovery.".into())));
+        }
+    }
     append_cdp_checks(&mut checks, opts, cdp_res.as_ref());
     let ok = !checks.iter().any(|c| c.status == Fail);
     let next_steps = checks
@@ -159,7 +177,7 @@ fn delegate_mode_check(
 
 fn cdp_launch_hint(cdp_port: u16) -> String {
     format!(
-        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. Chrome 136+ requires a dedicated --user-data-dir. Manual PowerShell launch: \
+        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. It auto-detects Chrome and falls back to Microsoft Edge (msedge.exe) on Windows. Chrome 136+ / Edge requires a dedicated --user-data-dir. Manual PowerShell launch: \
 $chrome = @(\"$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe\", \"${{env:ProgramFiles(x86)}}\\Google\\Chrome\\Application\\chrome.exe\", \"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\") | Where-Object {{ Test-Path $_ }} | Select-Object -First 1; & $chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$env:LOCALAPPDATA\\gemlatch-chrome-profile\" (macOS: open -na \"Google Chrome\" --args --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\"; Linux: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\")"
     )
 }
@@ -391,6 +409,9 @@ mod tests {
 
     fn healthy_gateway(delegate: bool) -> Result<HealthResponse, String> {
         Ok(HealthResponse {
+            managed_recovery: None,
+            snapshot_recovery: None,
+            lease_error: None,
             status: "ok".into(),
             version: Some("0.5.1".into()),
             tools: Some(10),
@@ -398,9 +419,6 @@ mod tests {
             redaction: None,
             root: Some("D:\\repo".into()),
             fs_mode: Some("sandbox".into()),
-            active_task_id: None,
-            in_flight_calls: 0,
-            isolation_lease: None,
         })
     }
 
@@ -428,6 +446,24 @@ mod tests {
 
     fn named_check<'a>(report: &'a DoctorReport, name: &str) -> &'a DoctorCheck {
         report.checks.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[test]
+    fn recovery_records_fail_doctor_even_if_gateway_is_healthy() {
+        for snapshot in [
+            serde_json::json!({"pending": [{"snapshot_id": "20260101_000000_000"}]}),
+            serde_json::json!({"error": "journal unreadable"}),
+        ] {
+            let mut health = healthy_gateway(false).unwrap();
+            health.snapshot_recovery = Some(snapshot);
+            let report = build_doctor_report(&options(true), Ok(health), None, None);
+            assert!(!report.ok);
+            assert_eq!(named_check(&report, "gateway").status, Pass);
+            assert_eq!(named_check(&report, "recovery").status, Fail);
+        }
+        let mut health = healthy_gateway(false).unwrap();
+        health.snapshot_recovery = Some(serde_json::json!({"pending": []}));
+        assert!(build_doctor_report(&options(true), Ok(health), None, None).ok);
     }
 
     #[test]
@@ -535,6 +571,8 @@ mod tests {
         assert_eq!(connection.status, Fail);
         let hint = connection.hint.as_deref().unwrap();
         assert!(hint.starts_with("On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort 9222."));
+        assert!(hint.contains("Microsoft Edge"));
+        assert!(hint.contains("msedge.exe"));
         assert!(hint.contains("--remote-debugging-port=9222"));
         assert!(hint.contains("--user-data-dir"));
         assert!(hint.contains("open -na \"Google Chrome\""));

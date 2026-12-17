@@ -44,13 +44,22 @@ param(
 
     [string]$BatchFile = '',
 
+    [string]$Resume = '',
+
+    [int]$MaxParallel = 0,
+
     [switch]$StopOnError,
 
     [string]$Mention = $(if ($env:GEMLATCH_MENTION) { $env:GEMLATCH_MENTION } else { 'gemlatch' }),
 
+    [string]$TabUrl = '',
+
     [string]$UiMode = $env:GEMLATCH_UI_MODE,
 
-    [string]$WebModel = $env:GEMLATCH_WEB_MODEL,
+    [string]$WebModel = '',
+
+    [ValidateSet('auto', 'everyday', 'deep')]
+    [string]$TaskReasoning,
 
     [string]$GemlatchBin = $env:GEMLATCH_BIN,
 
@@ -79,6 +88,8 @@ param(
     [switch]$ShareCargoTarget,
 
     [switch]$Detach,
+
+    [switch]$Concurrent,
 
     [string[]]$AllowWrite = @(),
 
@@ -134,22 +145,51 @@ if (-not $binPath) {
     exit 1
 }
 
-$isBatch = -not [string]::IsNullOrWhiteSpace($BatchFile)
+$hasBatchFile = -not [string]::IsNullOrWhiteSpace($BatchFile)
+$hasResume = -not [string]::IsNullOrWhiteSpace($Resume)
+$isBatch = $hasBatchFile -or $hasResume
+if (-not $isBatch -and -not [string]::IsNullOrWhiteSpace($TabUrl) -and $PSBoundParameters.ContainsKey('Mode') -and $Mode -eq 'new') {
+    Write-ErrorJson 'conflicting_tab_url_mode' 'Cannot specify -Mode new together with -TabUrl; omit -Mode or use -Mode continue.' @{} 1
+    exit 1
+}
+if ($PSBoundParameters.ContainsKey('MaxParallel') -and ($MaxParallel -lt 1 -or $MaxParallel -gt 8)) {
+    Write-ErrorJson 'invalid_max_parallel' '-MaxParallel must be an integer between 1 and 8.' @{} 1
+    exit 1
+}
+if ($Concurrent) {
+    if ($isBatch) {
+        Write-ErrorJson 'conflicting_concurrent_batch' '-Concurrent is for single-task delegation; use -MaxParallel with -BatchFile.' @{} 1
+        exit 1
+    }
+    if ($Force) {
+        Write-ErrorJson 'conflicting_concurrent_force' 'Cannot combine -Concurrent with -Force.' @{} 1
+        exit 1
+    }
+    if ($Mode -eq 'continue' -or -not [string]::IsNullOrWhiteSpace($TabUrl)) {
+        Write-ErrorJson 'conflicting_concurrent_mode' 'Cannot combine -Concurrent with -Mode continue or -TabUrl.' @{} 1
+        exit 1
+    }
+}
 $resolvedBatchFile = ''
 $resolvedTaskFile = ''
 $tempTaskFile = ''
 
 if (-not $CheckOnly) {
-    if ($isBatch) {
+    if ($hasBatchFile -and $hasResume) {
+        Write-ErrorJson 'conflicting_batch_args' 'Cannot specify both -BatchFile and -Resume.' @{} 1
+        exit 1
+    } elseif ($hasBatchFile) {
         if (-not (Test-Path -LiteralPath $BatchFile)) {
             Write-ErrorJson 'batch_file_missing' "Batch file not found: $BatchFile" @{} 1
             exit 1
         }
         $resolvedBatchFile = (Resolve-Path -LiteralPath $BatchFile).Path
+    } elseif ($hasResume) {
+        # Batch checkpoint is resolved on the gateway by batch_id.
     } else {
         if ([string]::IsNullOrWhiteSpace($TaskFile)) {
             if ([string]::IsNullOrWhiteSpace($TaskText)) {
-                Write-ErrorJson 'missing_task_input' 'Provide -TaskFile, -TaskText, or -BatchFile.' @{} 1
+                Write-ErrorJson 'missing_task_input' 'Provide -TaskFile, -TaskText, -BatchFile, or -Resume.' @{} 1
                 exit 1
             }
             $tempTaskFile = Join-Path ([System.IO.Path]::GetTempPath()) ("gemlatch-task-" + [System.Guid]::NewGuid().ToString('N') + ".md")
@@ -252,10 +292,13 @@ if ($CheckOnly) {
         unrestricted_fs = $unrestrictedFs
         will_switch     = $needsWorkspaceSwitch
         is_batch        = $isBatch
+        concurrent      = [bool]$Concurrent
         mode            = $Mode
+        tab_url         = $TabUrl
         template        = $Template
         ui_mode         = $UiMode
         web_model       = $WebModel
+        task_reasoning  = $TaskReasoning
     }
     Write-Output ($okPayload | ConvertTo-Json -Compress -Depth 4)
     exit 0
@@ -264,7 +307,8 @@ if ($CheckOnly) {
 if ($isBatch) {
     $baseArgs = @(
         'delegate-batch',
-        '--batch-file', $resolvedBatchFile,
+        $(if ($hasResume) { '--resume' } else { '--batch-file' }),
+        $(if ($hasResume) { $Resume.Trim() } else { $resolvedBatchFile }),
         '--port', $Port.ToString(),
         '--cdp-port', $CdpPort.ToString(),
         '--max-stdout-bytes', $MaxStdoutBytes.ToString(),
@@ -276,8 +320,23 @@ if ($isBatch) {
     if (-not [string]::IsNullOrWhiteSpace($UiMode)) {
         $baseArgs += @('--ui-mode', $UiMode.Trim())
     }
+    if ($TaskReasoning) {
+        $baseArgs += @('--task-reasoning', $TaskReasoning.ToLowerInvariant())
+    }
     if (-not [string]::IsNullOrWhiteSpace($WebModel)) {
         $baseArgs += @('--web-model', $WebModel.Trim())
+    }
+    if ($MaxParallel -gt 0) {
+        $baseArgs += @('--max-parallel', $MaxParallel.ToString())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
+        $baseArgs += @('--base-ref', $BaseRef.Trim())
+    }
+    if ($ExportPatchOnly) {
+        $baseArgs += '--export-patch-only'
+    }
+    if ($ShareCargoTarget) {
+        $baseArgs += '--share-cargo-target'
     }
     if ($StopOnError) {
         $baseArgs += '--stop-on-error'
@@ -297,7 +356,9 @@ if ($isBatch) {
         '--format', 'json'
     )
 
-    if ($Mode -eq 'continue') {
+    if (-not [string]::IsNullOrWhiteSpace($TabUrl)) {
+        $baseArgs += @('--continue', '--tab-url', $TabUrl.Trim())
+    } elseif ($Mode -eq 'continue') {
         $baseArgs += '--continue'
     } else {
         $baseArgs += '--new-chat'
@@ -370,6 +431,9 @@ if ($isBatch) {
     if ($Detach) {
         $baseArgs += '--detach'
     }
+    if ($Concurrent) {
+        $baseArgs += '--concurrent'
+    }
     foreach ($glob in $AllowWrite) {
         if (-not [string]::IsNullOrWhiteSpace($glob)) {
             $baseArgs += @('--allow-write', $glob)
@@ -382,6 +446,9 @@ if ($isBatch) {
     }
     if (-not [string]::IsNullOrWhiteSpace($UiMode)) {
         $baseArgs += @('--ui-mode', $UiMode.Trim())
+    }
+    if ($TaskReasoning) {
+        $baseArgs += @('--task-reasoning', $TaskReasoning.ToLowerInvariant())
     }
     if (-not [string]::IsNullOrWhiteSpace($WebModel)) {
         $baseArgs += @('--web-model', $WebModel.Trim())
@@ -467,7 +534,7 @@ if ($isBatch -and $needsWorkspaceSwitch) {
 
 $res = Invoke-DelegateOnce $baseArgs
 # Retry once on a foreground new-chat cold-start input box timeout.
-if (-not $isBatch -and -not $Detach -and ($res.Code -eq 1 -or $res.Code -eq 12) -and $Mode -eq 'new' -and $res.Stderr -match 'input box did not become ready within \d+s') {
+if (-not $isBatch -and -not $Detach -and ($res.Code -eq 1 -or $res.Code -eq 12) -and $Mode -eq 'new' -and [string]::IsNullOrWhiteSpace($TabUrl) -and $res.Stderr -match 'input box did not become ready within \d+s') {
     Start-Sleep -Seconds 2
     $res = Invoke-DelegateOnce $baseArgs
 }

@@ -2,6 +2,7 @@
 pub mod attach;
 mod batch;
 mod cache;
+pub mod cdp_lease;
 mod doctor;
 mod monitor;
 mod report;
@@ -16,15 +17,17 @@ mod tests;
 
 pub use batch::{
     BatchCliOptions, BatchDefaults, BatchDelegateReport, BatchItemCompact, BatchManifest,
-    BatchTaskItem, StringOrVec, aggregate_batch_exit_code, batch_exit_code_priority,
-    run_delegate_batch, serialize_bounded_batch_json,
+    BatchTaskItem, DEFAULT_MAX_PARALLEL, MAX_PARALLEL_LIMIT, PreparedBatchSubmission, StringOrVec,
+    TaskAccess, aggregate_batch_exit_code, batch_exit_code_priority,
+    parse_preset_acceptance_command, prepare_batch_submission, run_delegate_batch,
+    serialize_bounded_batch_json,
 };
 pub use cache::parse_cache_ttl_sec;
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
-pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
+pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};
-pub use session::is_specific_gemini_chat_url;
+pub use session::{gemini_tab_urls_match, is_specific_gemini_chat_url};
 pub use worker::{run_delegate_worker, run_wait};
 
 use std::fs;
@@ -42,7 +45,7 @@ use crate::task_bus::{TaskStatus, TaskTemplate};
 use report::emit_report;
 use watchdog::execute_delegate_internal;
 
-pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
+pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app?hl=en";
 pub const MAX_COMPACT_REPORT_BYTES: usize = 3 * 1024;
 
 pub const EXIT_COMPLETED: i32 = 0;
@@ -59,20 +62,6 @@ pub const EXIT_CDP_UNAVAILABLE: i32 = 12;
 pub const EXIT_GATE_MISMATCH: i32 = 13;
 pub const EXIT_REVIEW_REJECTED: i32 = 14;
 pub const EXIT_RATE_LIMITED: i32 = 15;
-pub const DEFAULT_WAIT_IF_BUSY_SEC: u64 = 600;
-
-fn default_wait_if_busy_sec() -> u64 {
-    DEFAULT_WAIT_IF_BUSY_SEC
-}
-
-pub fn parse_wait_for_approval(flag: bool, env_val: Option<&str>) -> bool {
-    flag || env_val.is_some_and(|v| {
-        let trimmed = v.trim();
-        trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-    })
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateErrorKind {
@@ -114,6 +103,7 @@ pub struct DelegateError {
     pub kind: DelegateErrorKind,
     pub message: String,
     pub retry_after_sec: Option<u64>,
+    pub send_phase: Option<String>,
 }
 
 impl DelegateError {
@@ -122,7 +112,13 @@ impl DelegateError {
             kind,
             message: message.into(),
             retry_after_sec: None,
+            send_phase: None,
         }
+    }
+
+    pub fn with_send_phase(mut self, phase: impl Into<String>) -> Self {
+        self.send_phase = Some(phase.into());
+        self
     }
 }
 
@@ -141,6 +137,24 @@ pub fn parse_web_model_candidates(values: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+pub fn parse_wait_for_approval(cli: bool, env_val: Option<&str>) -> bool {
+    if cli {
+        return true;
+    }
+    env_val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn environment_web_models() -> Vec<String> {
+    std::env::var("GEMLATCH_WEB_MODEL")
+        .map(|value| parse_web_model_candidates(&[value]))
+        .unwrap_or_default()
 }
 
 pub fn exit_reason_for_code(code: i32) -> &'static str {
@@ -168,6 +182,104 @@ pub enum OutputFormat {
     Markdown,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskReasoning {
+    Auto,
+    Everyday,
+    Deep,
+}
+
+impl TaskReasoning {
+    pub fn web_model(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Everyday => "Hydrogen",
+            Self::Deep => "Neon",
+        }
+    }
+
+    pub fn resolve(self, prompt: &str) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+
+        let prompt = prompt.to_lowercase();
+        let strong_signals = [
+            "系统设计",
+            "架构",
+            "重构",
+            "性能优化",
+            "安全审计",
+            "漏洞",
+            "并发",
+            "竞态",
+            "根因",
+            "深度审阅",
+            "全面审查",
+            "多模块",
+            "分布式",
+            "system design",
+            "architecture",
+            "refactor",
+            "performance optimization",
+            "security audit",
+            "vulnerability",
+            "concurrency",
+            "race condition",
+            "root cause",
+            "deep review",
+            "deep audit",
+            "comprehensive audit",
+            "深度审计",
+            "全面审计",
+            "comprehensive review",
+            "distributed",
+        ];
+        let work_signals = [
+            "实现",
+            "新增",
+            "修复",
+            "迁移",
+            "implement",
+            "feature",
+            "fix",
+            "migration",
+            "integrate",
+        ];
+        let strong_score = strong_signals
+            .iter()
+            .filter(|signal| prompt.contains(**signal))
+            .count();
+        let work_score = work_signals
+            .iter()
+            .filter(|signal| prompt.contains(**signal))
+            .count();
+        let structured_steps = prompt
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("- ")
+                    || line.starts_with("* ")
+                    || line.starts_with("1. ")
+                    || line.starts_with("2. ")
+                    || line.starts_with("3. ")
+            })
+            .count();
+        let score = strong_score * 2
+            + usize::from(prompt.chars().count() > 1_200)
+            + usize::from(structured_steps >= 3)
+            + usize::from(work_score >= 2);
+
+        if score >= 2 {
+            Self::Deep
+        } else {
+            Self::Everyday
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DelegateOptions {
     pub prompt: String,
@@ -186,11 +298,14 @@ pub struct DelegateOptions {
     pub cdp_port: u16,
     pub mention: Option<String>,
     pub ui_mode: Option<String>,
+    #[serde(default)]
+    pub model_source: Option<String>,
+    pub task_reasoning: Option<TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
+    #[serde(default)]
+    pub tab_url: Option<String>,
     pub force: bool,
-    #[serde(default = "default_wait_if_busy_sec")]
-    pub wait_if_busy_sec: u64,
     pub timeout_sec: u64,
     #[serde(default)]
     pub wait_for_approval: bool,
@@ -217,6 +332,18 @@ pub struct DelegateOptions {
     pub detach: bool,
     #[doc(hidden)]
     pub lease_owner: Option<String>,
+    #[serde(default)]
+    pub allow_concurrent: bool,
+    #[serde(default)]
+    pub require_task_id: bool,
+    #[serde(default)]
+    pub base_head: Option<String>,
+    #[serde(default)]
+    pub launch_stagger_ms: u64,
+    #[serde(skip)]
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+    #[serde(skip)]
+    pub dispatch_paused: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Clone, Debug)]
@@ -271,18 +398,6 @@ pub struct CdpProbeResult {
     pub hint: Option<String>,
 }
 
-fn select_gemini_probe_tab<'a>(page_targets: &[&'a CdpTarget]) -> Option<&'a CdpTarget> {
-    page_targets
-        .iter()
-        .find(|t| session::is_fresh_gemini_app_url(&t.url) || is_specific_gemini_chat_url(&t.url))
-        .or_else(|| {
-            page_targets
-                .iter()
-                .find(|t| t.url.contains("gemini.google.com"))
-        })
-        .copied()
-}
-
 pub async fn probe_cdp_status(
     cdp_port: u16,
     selectors_path: Option<&Path>,
@@ -307,7 +422,10 @@ pub async fn probe_cdp_status(
     };
     let page_targets: Vec<&CdpTarget> =
         targets.iter().filter(|t| t.target_type == "page").collect();
-    let gemini_tab = select_gemini_probe_tab(&page_targets);
+    let gemini_tab = page_targets
+        .iter()
+        .find(|t| t.url.contains("gemini.google.com"))
+        .copied();
     let mut probe_result: Option<PageProbe> = None;
     let mut probe_error: Option<String> = None;
     if let Some(tab) = gemini_tab
@@ -388,7 +506,88 @@ pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> 
     }
 }
 
+pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) -> i32 {
+    let mut path = match batch_id {
+        Some(id) => {
+            if let Err(err) = crate::runtime_state::validate_batch_id(id) {
+                eprintln!("gemlatch task batch-status: {err}");
+                return 1;
+            }
+            format!("/local/batches/{id}")
+        }
+        None => "/local/batches".to_owned(),
+    };
+    if summary {
+        path.push_str("?summary=true");
+    }
+    match get_json::<Value>(port, &path, Duration::from_secs(5)).await {
+        Ok(mut val) if summary => {
+            // Older gateways ignore the query and send the entire checkpoint.
+            // Only print the summary fields, including on mixed-version installs.
+            let records = match &mut val {
+                Value::Array(records) => records.as_mut_slice(),
+                record => std::slice::from_mut(record),
+            };
+            for record in records {
+                use crate::runtime_state::{BatchCheckpoint, BatchSummary};
+                let summary = if record.get("items").is_some() {
+                    serde_json::from_value::<BatchCheckpoint>(record.take()).map(BatchSummary::from)
+                } else {
+                    serde_json::from_value::<BatchSummary>(record.take())
+                };
+                match summary.and_then(serde_json::to_value) {
+                    Ok(value) => *record = value,
+                    Err(err) => {
+                        eprintln!("gemlatch task batch-status: invalid summary: {err}");
+                        return 1;
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("gemlatch task batch-status: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_batch_cancel(port: u16, batch_id: &str, abort_inflight: bool) -> i32 {
+    if let Err(err) = crate::runtime_state::validate_batch_id(batch_id) {
+        eprintln!("gemlatch task batch-cancel: {err}");
+        return 1;
+    }
+    let path = format!("/local/batches/{batch_id}/cancel");
+    match post_json::<Value>(
+        port,
+        &path,
+        &json!({ "abort_inflight": abort_inflight }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("gemlatch task batch-cancel: {err}");
+            1
+        }
+    }
+}
+
 pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
+    if opts.template.is_some_and(TaskTemplate::is_read_only) && !opts.acceptance_commands.is_empty()
+    {
+        eprintln!("read-only task templates cannot run acceptance commands");
+        return EXIT_LOCAL_ERROR;
+    }
     match post_json::<Value>(
         port,
         "/local/tasks",
@@ -415,6 +614,34 @@ pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
         }
         Err(err) => {
             eprintln!("gemlatch task submit: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_writes(port: u16, paused: bool) -> i32 {
+    match post_json::<Value>(
+        port,
+        "/local/writes",
+        &serde_json::json!({ "paused": paused }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(body) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string())
+            );
+            0
+        }
+        Err(err) => {
+            let cmd = if paused {
+                "pause-writes"
+            } else {
+                "resume-writes"
+            };
+            eprintln!("gemlatch workspace {cmd}: {err}");
             1
         }
     }
@@ -470,31 +697,6 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
     }
 }
 
-pub async fn run_workspace_writes(port: u16, paused: bool) -> i32 {
-    match post_json::<Value>(
-        port,
-        "/local/writes",
-        &json!({ "paused": paused }),
-        Duration::from_secs(5),
-    )
-    .await
-    {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            let verb = if paused {
-                "pause-writes"
-            } else {
-                "resume-writes"
-            };
-            eprintln!("gemlatch workspace {verb}: {err}");
-            1
-        }
-    }
-}
-
 pub fn emit_error_json(err: &DelegateError) -> String {
     let mut value = json!({
         "ok": false,
@@ -505,19 +707,145 @@ pub fn emit_error_json(err: &DelegateError) -> String {
     if let Some(retry) = err.retry_after_sec {
         value["retry_after_sec"] = retry.into();
     }
+    if let Some(phase) = &err.send_phase {
+        value["send_phase"] = phase.clone().into();
+    }
     value.to_string()
+}
+
+fn is_transient_refusal_report(report: &DelegateReport) -> bool {
+    if !report.changed_files.is_empty() {
+        return false;
+    }
+    let text = format!(
+        "{} {}",
+        report.summary,
+        report.web_reply_excerpt.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    text.contains("tool access unavailable")
+        || text.contains("cannot access local files")
+        || text.contains("don't have access to your local")
+        || text.contains("do not have access to your local")
+        || text.contains("unable to access tools")
+        || text.contains("无法访问本地文件")
+        || text.contains("没有权限访问本地")
+}
+
+fn should_failover_report(report: &DelegateReport) -> bool {
+    report.status == TaskStatus::RateLimited
+        || (matches!(
+            report.status,
+            TaskStatus::Failed | TaskStatus::NeedsHuman | TaskStatus::CompletedUnreported
+        ) && is_transient_refusal_report(report))
+}
+
+async fn resolve_cache_workspace(opts: &DelegateOptions) -> Option<PathBuf> {
+    if let Some(ws) = opts.workspace.as_deref() {
+        return fs::canonicalize(ws).ok().map(strip_verbatim_prefix);
+    }
+    let health = get_json::<session::HealthResponse>(opts.port, "/health", Duration::from_secs(2))
+        .await
+        .ok()?;
+    health
+        .root
+        .and_then(|r| fs::canonicalize(r).ok())
+        .map(strip_verbatim_prefix)
+}
+
+async fn execute_with_model_failover(
+    opts: DelegateOptions,
+) -> Result<DelegateReport, DelegateError> {
+    if opts.web_model_candidates.len() <= 1 || opts.continue_chat || opts.tab_url.is_some() {
+        return Box::pin(execute_delegate_internal(opts)).await;
+    }
+    let mut remaining = opts.web_model_candidates.clone();
+    let total = remaining.len();
+    let mut attempt = 0usize;
+    let mut last_report: Option<DelegateReport> = None;
+    while !remaining.is_empty() {
+        attempt += 1;
+        let mut attempt_opts = opts.clone();
+        attempt_opts.web_model_candidates = remaining.clone();
+        if attempt > 1 {
+            attempt_opts.task_reasoning = None;
+            eprintln!(
+                "[GemLatch] Model failover ({attempt}/{total}): retrying with candidates {:?}...",
+                remaining
+            );
+        }
+        match Box::pin(execute_delegate_internal(attempt_opts)).await {
+            Ok(report) => {
+                if remaining.len() > 1 && should_failover_report(&report) {
+                    let failed = report
+                        .web_model
+                        .clone()
+                        .unwrap_or_else(|| remaining[0].clone());
+                    let prev_len = remaining.len();
+                    remaining.retain(|m| !m.eq_ignore_ascii_case(&failed));
+                    if remaining.len() == prev_len {
+                        remaining.remove(0);
+                    }
+                    last_report = Some(report);
+                    continue;
+                }
+                return Ok(report);
+            }
+            Err(err) => {
+                if remaining.len() > 1
+                    && matches!(
+                        err.kind,
+                        DelegateErrorKind::RateLimited | DelegateErrorKind::GateMismatch
+                    )
+                {
+                    remaining.remove(0);
+                    continue;
+                }
+                if let Some(prev) = last_report {
+                    return Ok(prev);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(last_report.expect("at least one candidate ran"))
 }
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
-    let max_stdout_bytes = opts.max_stdout_bytes;
+    let minimum = if opts.detach { 112 } else { 40 };
+    if opts.max_stdout_bytes < minimum {
+        eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
+        return EXIT_LOCAL_ERROR;
+    }
+    let max_stdout_bytes = opts.max_stdout_bytes - 1;
+    let cache_ctx = if opts.managed.is_none() && cache::is_cacheable(&opts) {
+        resolve_cache_workspace(&opts).await.map(|ws| {
+            let key = cache::compute_cache_key(&ws, &opts);
+            (ws, key)
+        })
+    } else {
+        None
+    };
+    if let Some((ref ws, ref key)) = cache_ctx
+        && let Some(cached) = cache::load_cached_report(ws, key, opts.cache_ttl_sec)
+    {
+        eprintln!("[GemLatch] Read-only cache hit (key={})", &key[..12]);
+        emit_report(&cached, format, max_stdout_bytes);
+        return cached.exit_code;
+    }
     let result = if opts.managed.is_some() {
         Box::pin(worker::run_managed(opts)).await
     } else {
-        Box::pin(execute_delegate_internal(opts)).await.map(Some)
+        Box::pin(execute_with_model_failover(opts)).await.map(Some)
     };
     match result {
         Ok(Some(report)) => {
+            if report.exit_code == EXIT_COMPLETED
+                && let Some((ref ws, ref key)) = cache_ctx
+            {
+                cache::store_cached_report(ws, key, &report);
+            }
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }
@@ -525,7 +853,15 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         Err(err) => {
             eprintln!("gemlatch delegate: {}", err.message);
             if format == OutputFormat::Json {
-                println!("{}", emit_error_json(&err));
+                let detail = emit_error_json(&err);
+                if detail.len() <= max_stdout_bytes {
+                    println!("{detail}");
+                } else {
+                    println!(
+                        "{{\"exit_code\":{},\"truncated\":true}}",
+                        err.kind.exit_code()
+                    );
+                }
             }
             err.kind.exit_code()
         }

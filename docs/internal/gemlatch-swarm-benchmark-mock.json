@@ -1,0 +1,164 @@
+{
+  "configuration": {
+    "acceptance": "git grep fixed task content",
+    "dispatch_stagger_ms": 200,
+    "parallel_levels": [
+      1,
+      2,
+      4
+    ],
+    "repetitions": 3,
+    "tasks": 4
+  },
+  "context_preview_comparison": {
+    "calls_avoided_per_success": 1.0,
+    "note": "The baseline mock worker explicitly performs one extra batch_read to reconstruct the omitted context.",
+    "parallel_levels": [
+      1
+    ],
+    "with_context_mcp_tool_calls_per_success": 3.0,
+    "without_context_mcp_tool_calls_per_success": 4.0
+  },
+  "measured_at": "2026-12-16T13:59:11.0867587+00:00",
+  "note": "Mock-provider results validate the measurement pipeline only and are not evidence of real Gemini Web concurrency or speedup.",
+  "provider": "mock-cdp",
+  "results": [
+    {
+      "gate_mismatches": 0,
+      "manual_interventions": 0,
+      "max_parallel": 1,
+      "mcp_tool_calls_per_success": 3.0,
+      "runs": 3,
+      "stage_samples": [
+        {
+          "acceptance_ms": 1068,
+          "cdp_dispatch_wait_ms": 84,
+          "generation_ms": 3757,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1538,
+          "queue_wait_ms": 24451,
+          "task_total_ms": 29396,
+          "wall_total_ms": 16431
+        },
+        {
+          "acceptance_ms": 1474,
+          "cdp_dispatch_wait_ms": 104,
+          "generation_ms": 3608,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 2105,
+          "queue_wait_ms": 28757,
+          "task_total_ms": 33989,
+          "wall_total_ms": 22705
+        },
+        {
+          "acceptance_ms": 1039,
+          "cdp_dispatch_wait_ms": 97,
+          "generation_ms": 3808,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1588,
+          "queue_wait_ms": 28201,
+          "task_total_ms": 33193,
+          "wall_total_ms": 17959
+        }
+      ],
+      "success_rate": 1.0,
+      "wall_duration_ms": {
+        "median": 17959,
+        "p95": 22705
+      }
+    },
+    {
+      "gate_mismatches": 0,
+      "manual_interventions": 0,
+      "max_parallel": 2,
+      "mcp_tool_calls_per_success": 3.0,
+      "runs": 3,
+      "stage_samples": [
+        {
+          "acceptance_ms": 849,
+          "cdp_dispatch_wait_ms": 538,
+          "generation_ms": 2887,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1302,
+          "queue_wait_ms": 8828,
+          "task_total_ms": 13152,
+          "wall_total_ms": 10737
+        },
+        {
+          "acceptance_ms": 1020,
+          "cdp_dispatch_wait_ms": 545,
+          "generation_ms": 3843,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1506,
+          "queue_wait_ms": 10497,
+          "task_total_ms": 15955,
+          "wall_total_ms": 12170
+        },
+        {
+          "acceptance_ms": 859,
+          "cdp_dispatch_wait_ms": 525,
+          "generation_ms": 2768,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1314,
+          "queue_wait_ms": 9313,
+          "task_total_ms": 13516,
+          "wall_total_ms": 11286
+        }
+      ],
+      "success_rate": 1.0,
+      "wall_duration_ms": {
+        "median": 11286,
+        "p95": 12170
+      }
+    },
+    {
+      "gate_mismatches": 0,
+      "manual_interventions": 0,
+      "max_parallel": 4,
+      "mcp_tool_calls_per_success": 3.0,
+      "runs": 3,
+      "stage_samples": [
+        {
+          "acceptance_ms": 1161,
+          "cdp_dispatch_wait_ms": 1473,
+          "generation_ms": 3722,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1807,
+          "queue_wait_ms": 436,
+          "task_total_ms": 6863,
+          "wall_total_ms": 12331
+        },
+        {
+          "acceptance_ms": 908,
+          "cdp_dispatch_wait_ms": 1454,
+          "generation_ms": 2815,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1357,
+          "queue_wait_ms": 436,
+          "task_total_ms": 5691,
+          "wall_total_ms": 10442
+        },
+        {
+          "acceptance_ms": 895,
+          "cdp_dispatch_wait_ms": 1463,
+          "generation_ms": 3672,
+          "mcp_tool_calls": 12,
+          "mcp_tool_time_ms": 1388,
+          "queue_wait_ms": 376,
+          "task_total_ms": 6486,
+          "wall_total_ms": 10225
+        }
+      ],
+      "success_rate": 1.0,
+      "wall_duration_ms": {
+        "median": 10442,
+        "p95": 12331
+      }
+    }
+  ],
+  "schema_version": 1,
+  "source_revision": {
+    "commit": "68e619546be9dff637c0fa27f9b729f61cbeb435",
+    "dirty": true
+  }
+}

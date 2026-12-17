@@ -1,6 +1,6 @@
 [package]
 name = "gemlatch"
-version = "0.6.2"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Turn Gemini Web into your local Coding Agent and a native Antigravity Subagent — single-binary Rust Streamable HTTP MCP gateway with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."
@@ -26,7 +26,7 @@ lto = "thin"
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
-chrono = "0.4.45"
+jiff = "1.0.3"
 clap = { version = "4.6.10", features = ["derive"] }
 globset = "0.4.22"
 grep-regex = "0.1.15"
@@ -36,11 +36,11 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 rand = "0.10.4"
 regex = "1.13.2"
-rmcp = { version = "3.12.0", features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.12.0", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+sha2 = "0.11.3"
 similar = "3.2.1"
 subtle = "2.6.1"
 syn = { version = "3.0.10", features = ["full", "parsing"] }

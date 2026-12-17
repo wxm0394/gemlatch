@@ -6,7 +6,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-让 Claude Code、Cursor 或 Antigravity（反重力）把重活派给 Gemini 网页端，自己等待期 `0` Token 等结果——或通过官方 MCP Developer Mode 直接把 Gemini 网页端变成你的本地 Coding Agent。
+让 Claude Code、Cursor 或 Antigravity（反重力）把重活派给**最高 8 路并发的 Gemini 网页端蜂群子代理（Swarm Mode）**，主代理等待期 `0` Token 等结果——或通过官方 MCP Developer Mode 直接把 Gemini 网页端变成你的本地 Coding Agent。
 
 <p align="center">
   <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch 子代理闭环委派演示" width="820">
@@ -17,14 +17,16 @@
 
 ## 适用前提
 
-GemLatch 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。按 Google 要求，以下 **4 项条件缺一不可**，否则网页端不会显示 Developer Mode 入口：
+GemLatch 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。**最主要的条件是使用 English 界面**：先将 Google 账号语言设为 **English (United States)**，重新加载 Gemini 网页端，再查找 Developer Mode 入口。
 
-1. **界面语言必须切换为 English**（`English` / `United States`），简体中文等非英文界面下入口隐藏。
-2. **账号与网络处于美国（US）地区，且年满 18 岁。**
-3. **仅支持个人 Google 账号**（暂不支持 Google Workspace 企业 / 教育账号）。
-4. **必须开启 Gemini Apps Activity / History**（历史记录）。
+同时检查账号设置：
+
+1. **使用个人 Google 账号**（暂不支持 Google Workspace 企业 / 教育账号）。
+2. **开启 Gemini Apps Activity / History**（历史记录）。
 
 此外，Google 仅接受**公网 HTTPS 的 Streamable HTTP 端点**（MCP `2025-03-26`–`2025-11-25`），不支持 `localhost` 直连或旧版 SSE，需配合 HTTPS 隧道（推荐 `ngrok`，亦支持 `cloudflared`）。可选 `delegate` 模式还要求 Chrome 以 `--remote-debugging-port=9222` 配合独立 `--user-data-dir` 启动（Chrome 136 起强制要求）。
+
+（可用性参考：美国 US 地区、年满 18 岁等因素可能影响入口开放；请以实际账号是否显示 Developer Mode 入口为准，仅切换语言不保证获得访问权限。）
 
 ## 安装
 
@@ -49,6 +51,7 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 > [!IMPORTANT]
 > - **在 Gemini 网页端必须 `@<你的应用名>` 才会调用 MCP 工具**：每次在 Gemini 网页端**新开对话**时，首条消息务必输入 `@<你的应用名>`（你在 Developer Mode 里填的 Custom MCP App 名称）激活工具，否则 Gemini 不会调用本地工具；同一对话内后续追问无需重复 `@`。子代理模式（`delegate` / `install-rule`）请在 `--mention <应用名>` 中填同一个名字（不带 `@`）。
 > - **主 Agent 自动调用的前提**：完成第 6 步 `gemlatch install-rule` 后，务必在 Antigravity / Claude Code / Cursor 中**新开一个对话**，全局规则才会加载并开始自动派单。
+> - **想按需触发而不是常驻？** 给 `gemlatch install-rule` 加上 `--mode skill`，会写入 `SKILL.md`（Claude Code / Antigravity / `~/.agents/skills`）而非常驻规则。日常对话不占用上下文，只有你明确说"用 gemlatch""委派给 gemini"时才会触发。
 
 > **排障提示**：模式一（本地 Coding Agent）请运行 `gemlatch doctor --skip-cdp` 检查本地网关（Windows 检查公网 HTTPS 隧道连通可运行 `.\scripts\verify-public.ps1 -FullSmoke`）；模式二（`--enable-delegate`）全链路排查请直接运行 `gemlatch doctor`。
 
@@ -66,12 +69,44 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 ### 子代理模式（`--enable-delegate`）
 
-此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`gemlatch delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。遇到登录拦截、CAPTCHA 或 Allow/Deny 审批超时会返回 `needs_human`（退出码 `4`）。运行 `gemlatch doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
+此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`gemlatch delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工默认收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。检测到登录拦截、CAPTCHA 或 Allow/Deny 确认卡片时立即返回 `needs_human`（退出码 `4`）。`--approval-timeout-sec` 仅作兼容保留。运行 `gemlatch doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
-- v0.6.0 的**工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在仓库外创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`、`commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `.runtime/<port>/reports/`。
+- **Task 模式推理强度选择（`--task-reasoning auto|everyday|deep`）**：自动或按任务显式选择 `Everyday help`（`Hydrogen`）与 `Deeper analysis`（`Neon`），发送前强制验证 Task 模式与目标模型（不符即以退出码 `13` 拒发）。
+- **验收重试**按任务和 `acceptance_attempt`（默认 `1`）去重。修复后，将回执中的 `next_acceptance_attempt` 作为新一轮 `acceptance_attempt` 提交。只读模板 `recon` 和 `review` 使用文字验收条件。
+- **工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在仓库外创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`、`commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `.runtime/<port>/reports/`。
 - **后台执行**通过 `--detach` 启用，返回任务 ID 和后台 worker PID。`gemlatch wait <task_id>` 通过回环接口读取报告，主代理等待期消耗 `0` Token。崩溃后，网关会回收孤立租约。
 - **任务级写入围栏**通过 `--allow-write` 与 `--forbid-write` 在网关写入围栏的基础上进一步限制 `safe_patch`。
 - **全局模型冷却**状态跨工作区持久化。派单遇到限流会返回 `rate_limited`（退出码 `15`）和 `retry_after_sec`。
+- **`@mention` v2 加固与 Windows Edge 自动回退**：拆分提示准备/提交并增强 `mention_chip` 校验与 `selectors.toml` 覆盖；`scripts/start-chrome.ps1` 默认打开 `https://gemini.google.com/app?hl=en`，未检测到 Chrome 时自动回退到 Microsoft Edge（独立 `gemlatch-edge-profile`）。
+
+### 蜂群模式 / Swarm Mode（`v0.7.0` — 最高 8 路并发子代理）
+
+无需额外公网隧道或改动工作区，**仅凭单个本地 GemLatch 网关与同一条 `/mcp/<key>` 端点**，即可将你的 Gemini 网页端扩展为严格隔离的并发子代理蜂群（默认仍保持串行 `--max-parallel 1`）：
+
+- **单任务独立并发 + 增量唤醒（`gemlatch delegate --concurrent`）**：Antigravity / Claude Code / Cursor 可在同轮并行启动多条独立后台委派，**任意一个子任务完成立刻返回并唤醒主 Agent 推进下一步，其余任务继续在后台运行**，彻底消除批处理木桶效应（并发写任务须配合 `--isolate`，且不可与 `--force`、`--continue` 或 `--tab-url` 同用）。
+- **声明式 DAG 批量蜂群编排（`gemlatch delegate-batch --max-parallel 1..=8`）**：Manifest v2 支持 `depends_on` DAG 依赖编排、`exclusive_group` 互斥组、`access: "read_only" | "write"` 读写权限分层、`allow_write` 重叠预检，以及多个隔离写任务共享的固定 `base_head` SHA。
+- **全链路零串线隔离保障**：
+  - **单一端点按 `task_id` 强制路由**：全量 MCP 工具 schema 新增可选 `task_id` 参数（并发模式下必填），每次工具调用、心跳、写围栏与取消都 fail-closed 绑定到对应任务的专属 `AgentTools` 实例。
+  - **工作树写根硬围栏**：并发隔离写任务即便在网关开启 `--unrestricted-fs` 时，仍强制锁定写入边界在各自 worktree 根内，互不污染且不影响主仓库。
+  - **跨进程 CDP 标签页原子租约与前台派发锁（`cdp_lease`）**：自动租约空闲 `/app` 页或通过 `/json/new` 自动开新页；仅对切模式/选模型/`@mention`/发送的短阶段做跨进程串行加锁与错峰（`GEMLATCH_SWARM_STAGGER_MS`，默认 `2000ms`），发完即刻释放焦点让全部标签页真正并行生成与并行调工具；会话按任务隔离持久化于 `.mcp-trash/delegate-sessions/<task_id>.json`。
+  - **检查点断点续跑与防重放保护**：批次断点持久化在 `.runtime/<port>/batches/<batch_id>.json`（达到 `64 KiB` 的 v2 清单外置 `<sha256>.manifest` 并校验哈希）；遇限流（`15`）、CAPTCHA、登录门或 Allow/Deny 确认卡（`4`）立即全局暂停新派发并保全已完成结果；发送状态不明记为 `send_state_unknown` 永不自动重发。
+
+```bash
+# 单任务并行后台派发（每完成一个即立刻唤醒主 Agent 推进下一步）
+gemlatch delegate --task-file .gemlatch/recon-a.md --template recon --task-reasoning everyday --concurrent --format json
+gemlatch delegate --task-file .gemlatch/review-b.md --template review --task-reasoning deep --concurrent --format json
+
+# 声明式 DAG 批量蜂群（最高 8 并发）+ 断点检查与续跑
+gemlatch delegate-batch --batch-file .gemlatch/batch.json --max-parallel 4 --format json
+gemlatch delegate-batch --resume <batch-id> --format json
+gemlatch task batch-status --summary
+gemlatch task batch-status <batch-id>
+gemlatch task batch-cancel <batch-id> --abort-inflight
+```
+
+> [!IMPORTANT]
+> - **升级启用蜂群模式前请刷新一次 Custom App**：由于所有 MCP 工具 schema 新增了可选 `task_id` 参数，老用户在使用 `--concurrent` 或 `--max-parallel > 1` 前，请先在 Gemini Web **Developer Mode 中刷新并重新保存一次 Custom App**。
+> - **平台并发与限流风险提示**：`1..=8`（默认 `1`）仅是 GemLatch 的本地工程并发上限（建议只读 Hydrogen 用 `4–6` 路、隔离写任务用 `2–4` 路、Neon 深度任务用 `2–3` 路）；Google 并不保证或允许任何特定的多标签页并发数，平台配额与风控限制会动态变化。一旦遇到限流（`15`）、人机校验（CAPTCHA）、登录提示或 Allow/Deny 确认卡片（`4`），调度会立即暂停新派发并交由人工处理。
 
 ## 文档索引
 
@@ -96,3 +131,10 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 ## 开源协议
 
 本项目基于 [GNU GPLv3](LICENSE)（`GPL-3.0-only`）开源。
+
+
+### v0.6.6 恢复与资源限制
+
+隔离任务在清理前保存并验证包含二进制内容的本地私有恢复补丁，使用单个交付提交包含任务范围内的完整改动。无法完成保全时返回 `artifact_status`、`retained_worktree` 和 `preservation_error`，并保留工作树。`/health` 与 `gemlatch doctor` 可查询未完成回滚和托管任务恢复诊断。未完成回滚会阻止其他写入；使用记录的快照 ID 重试 `rollback_last`，先补偿到操作前状态，再显式重试完整回滚。
+
+同一规范工作区由一个网关实例持有，跨端口同样约束。输入、队列和持久化记录受预算限制，超限时保留已有有效状态。期限、私有产物保留和恢复操作见[参考文档](docs/reference.md#v066-recovery-and-resource-policy)与[委派指南](docs/delegate-guide.md)。

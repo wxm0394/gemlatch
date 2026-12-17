@@ -1,4 +1,6 @@
+pub mod budgets;
 pub mod cdp;
+pub mod clock;
 pub mod compact;
 pub mod delegate;
 pub mod exec;
@@ -7,6 +9,8 @@ pub mod git_diff;
 pub mod guard;
 pub mod install_rule;
 pub mod local_http;
+pub mod local_request;
+pub mod metrics;
 mod preflight;
 pub mod process;
 mod read_output;

@@ -65,6 +65,7 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
         "CF-Connecting-IP",
         "X-Forwarded-For",
         "X-Forwarded-Host",
+        "X-Forwarded-Proto",
         "X-Real-IP",
         "True-Client-IP",
         "Via",
@@ -82,6 +83,60 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
     assert!(!local_headers(&headers));
 }
 
+#[tokio::test]
+async fn batch_scheduler_exit_marks_unfinished_checkpoint_failed() {
+    use gemlatch::runtime_state::{BatchCheckpoint, RuntimeState};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let directory = tempdir().unwrap();
+    let runtime = Arc::new(RuntimeState::open(directory.path(), 41001).unwrap());
+    let batch_id = "batch_monitor_exit";
+    let now = gemlatch::clock::Utc::now().to_rfc3339();
+    let checkpoint = BatchCheckpoint {
+        schema_version: 1,
+        batch_id: batch_id.into(),
+        status: "queued".into(),
+        revision: 1,
+        created_at: now.clone(),
+        updated_at: now,
+        ..Default::default()
+    };
+    runtime.set_batch_checkpoint(&checkpoint).unwrap();
+
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "exit", "7"]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 7"]);
+        command
+    };
+    let child = command.spawn().unwrap();
+    managed::monitor_batch_scheduler(
+        child,
+        runtime.clone(),
+        batch_id.into(),
+        directory.path().join("scheduler.stderr.log"),
+    )
+    .await;
+
+    let after = runtime.batch_progress(batch_id).unwrap().unwrap();
+    assert_eq!(after.status, "failed");
+    assert_eq!(after.revision, 2);
+    assert!(
+        after
+            .paused_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exit")),
+        "{after:?}"
+    );
+}
+
 #[test]
 fn version_flag_outputs_package_version() {
     for flag in ["--version", "-V"] {
@@ -93,6 +148,123 @@ fn version_flag_outputs_package_version() {
             "unexpected version output for {flag}: {text}"
         );
     }
+}
+
+#[test]
+fn task_reasoning_selects_task_mode_models_and_conflicts_with_web_model() {
+    let cli = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--task-reasoning",
+        "deep",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli.command else {
+        panic!("expected delegate command");
+    };
+    let reasoning = args.task_reasoning.unwrap();
+    assert_eq!(reasoning, gemlatch::delegate::TaskReasoning::Deep);
+    assert_eq!(reasoning.web_model(), "Neon");
+    assert_eq!(
+        gemlatch::delegate::TaskReasoning::Everyday.web_model(),
+        "Hydrogen"
+    );
+
+    let conflict = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--task-reasoning",
+        "everyday",
+        "--web-model",
+        "Hydrogen",
+    ]);
+    assert!(conflict.is_err());
+}
+
+#[test]
+fn delegate_concurrent_flag_parsing_and_conflicts() {
+    let ok_recon = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "scan module",
+        "--template",
+        "recon",
+        "--concurrent",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = ok_recon.command else {
+        panic!("expected delegate command");
+    };
+    assert!(args.concurrent);
+
+    for conflicting_flag in [
+        vec!["--force"],
+        vec!["--continue"],
+        vec!["--tab-url", "https://gemini.google.com/app/abc123"],
+    ] {
+        let mut argv = vec!["gemlatch", "delegate", "--prompt", "task", "--concurrent"];
+        argv.extend(conflicting_flag);
+        assert!(
+            Cli::try_parse_from(argv).is_err(),
+            "expected --concurrent conflict"
+        );
+    }
+}
+
+#[test]
+fn delegate_tab_url_cli_parsing_and_new_chat_conflict() {
+    let cli_with_continue = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--continue",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli_with_continue.command else {
+        panic!("expected delegate command");
+    };
+    assert!(args.continue_chat);
+    assert_eq!(
+        args.tab_url.as_deref(),
+        Some("https://gemini.google.com/app/abc123")
+    );
+
+    let cli_tab_only = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli_tab_only.command else {
+        panic!("expected delegate command");
+    };
+    assert!(!args.continue_chat);
+    assert_eq!(
+        args.tab_url.as_deref(),
+        Some("https://gemini.google.com/app/abc123")
+    );
+
+    let conflict = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--new-chat",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ]);
+    assert!(conflict.is_err());
 }
 
 async fn send_raw_http(addr: SocketAddr, request: &str) -> String {
@@ -123,8 +295,11 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .unwrap();
     let guard = ExecutionGuard::new();
     let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
     let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared.clone(),
+        task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -141,7 +316,8 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         redaction_key: None,
         runtime: None,
     });
-    let server = McpServer::from_shared(shared, guard, ToolOptions::default());
+    let server =
+        McpServer::from_shared_with_registry(shared, task_tools, guard, ToolOptions::default());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -324,7 +500,9 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
 
     let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
     let manager = WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared,
+        task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,

@@ -7,7 +7,7 @@ GemLatch 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验�
 ### 1.1 以远程调试端口启动独立配置目录 Chrome（仅回环 `127.0.0.1`）
 
 ```powershell
-# Windows 一键脚本（推荐：自动探测 9222 端口、定位 chrome.exe 并创建独立 profile；双击 start-delegate.bat 时也会自动调用）
+# Windows 一键脚本（推荐：自动探测 9222 端口、定位 chrome.exe；若未安装 Chrome 则自动回退到 msedge.exe 并使用独立的 gemlatch-edge-profile；默认打开 https://gemini.google.com/app?hl=en）
 .\scripts\start-chrome.ps1
 
 # Windows 手动命令（PowerShell: auto-locate chrome.exe and expand $env:LOCALAPPDATA）
@@ -27,7 +27,7 @@ open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$H
 google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
 ```
 
-> **Chrome 136+ 与安全提示**：自 Chrome 136 起，默认用户配置目录会静默忽略 `--remote-debugging-port`，因此必须配合独立 `--user-data-dir=<path>`，首次需在该独立 profile 中登录一次 Gemini。`--remote-debugging-port=9222` 默认仅绑定本机回环 `127.0.0.1`。GemLatch 的 CDP 客户端严格拒绝任何非 `127.0.0.1`/`localhost` 地址，绝不外发公网请求，也不会绕过 Google 登录、人机校验或 Allow/Deny 确认卡片。
+> **Chrome 136+ 与语言提示**：自 Chrome 136 起，默认用户配置目录会静默忽略 `--remote-debugging-port`，因此必须配合独立 `--user-data-dir=<path>`（`scripts/start-chrome.ps1` 会为 Chrome 使用 `gemlatch-chrome-profile`，回退到 Microsoft Edge 时自动切换为 `gemlatch-edge-profile`，避免共用/损坏同一配置目录），首次需在该独立 profile 中登录一次 Gemini。`scripts/start-chrome.ps1` 与 `--new-chat` 默认打开 `https://gemini.google.com/app?hl=en`（`?hl=en` 仅保证界面文案为英文，要启用 `</> Developer Mode` 仍需在 Google 账号设置中将语言设为 **English (United States)**）。`--remote-debugging-port=9222` 默认仅绑定本机回环 `127.0.0.1`。GemLatch 的 CDP 客户端严格拒绝任何非 `127.0.0.1`/`localhost` 地址，绝不外发公网请求，也不会绕过 Google 登录、人机校验或 Allow/Deny 确认卡片。
 
 ### 1.2 开启 `--enable-delegate` 启动网关
 
@@ -39,9 +39,11 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chro
 gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file .\secret.key --enable-delegate
 ```
 
-默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 `get_pending_task`（纯只读）与 `report_task_done`（变为 10 / 11 工具）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。
+默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 worker 工具 `get_pending_task`、`report_task_done`，以及仅本机宿主可见的 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`（共 14 工具；shell 与 `read_image` 分别额外增加）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。JSON 对象结果会同时保留原有文本块并设置 MCP `structuredContent`，方便宿主直接读取状态、失败原因与产物字段。
 
-> **重要提示**：**首次从模式一（8 工具）切到模式二（10 工具）时，务必回 Gemini 网页端 Developer Mode 刷新 / 重新保存一次 MCP App，确认工具数变为 10 个后再派单**（Gemini 网页端会缓存旧工具列表）。
+> **重要提示**：
+> - **首次切换委派模式时刷新 MCP App**：Gemini Web Developer Mode 会缓存旧工具列表，请刷新并重新保存一次 Custom App。Gemini Web 来源只看到 worker 工具，4 个批次编排工具会在列表与调用两层同时拒绝。
+> - **Swarm Mode 工具 schema 刷新**：worker 工具 schema 增加可选 `task_id`（并发时必须每次传入任务提示中的精确值，例如 `task_20261215_000001_aabbcc`）；宿主批次工具刻意不带该字段。已有 Custom App 用户在使用 `delegate-batch --max-parallel > 1` 前请刷新工具列表。
 
 ### 1.3 `gemlatch install-rule` 一键安装主 Agent 全局规则
 
@@ -82,6 +84,9 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --new-chat --
 # 3. 验收不通过时复用同一会话打回返工（跳过 @ 唤醒）
 gemlatch delegate --task-file .gemlatch/review.md --continue --format json
 
+# 3b. 手动接管已打开的 Gemini 会话标签页（Gemini Web 改版导致 @ 菜单失效时的稳定兜底）
+gemlatch delegate --task-file .gemlatch/task.md --continue --tab-url "https://gemini.google.com/app/<id>" --format json
+
 # 4. 查看当前任务状态与 MCP 心跳 / 取消卡死任务
 gemlatch task status --port 3006
 gemlatch task cancel --port 3006 <task_id> --abort-inflight
@@ -96,8 +101,20 @@ gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\p
 # 7. 任务模板 + 服务端验收门 + 第二会话交叉审查 + 候选模型回退
 gemlatch delegate --task-file .gemlatch/build.md --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --web-model "Pro,Thinking" --format json
 
-# 8. 顺序执行批量任务队列（全部完成后只唤醒一次）
+# 8. 顺序或并发（Swarm Mode）执行任务（批量队列最多 8 并发；单任务 --concurrent 支持主 Agent 并行后台派发、完成一个即推进）
+gemlatch delegate --task-file .gemlatch/recon-a.md --template recon --concurrent --format json
 gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-model "Pro,Thinking" --format json
+gemlatch delegate-batch --batch-file .gemlatch/batch.json --max-parallel 4 --base-ref HEAD --export-patch-only --share-cargo-target --format json
+gemlatch delegate-batch --resume <batch-id> --format json
+
+# 查看或取消批量任务断点
+gemlatch task batch-status --summary --port 3006
+gemlatch task batch-status [<batch-id>] --port 3006
+gemlatch task batch-cancel <batch-id> [--abort-inflight] --port 3006
+
+# 9. Task 模式会自动按任务复杂度选择 Hydrogen 或 Neon；也可手动指定档位
+gemlatch delegate --task-file .gemlatch/task.md --ui-mode task --new-chat --format json
+gemlatch delegate --task-file .gemlatch/task.md --task-reasoning deep --new-chat --format json
 ```
 
 #### `gemlatch doctor` 输出样例
@@ -105,7 +122,7 @@ gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-
 当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.2, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
@@ -120,7 +137,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode`、`web_model`，并附带 `tunnel`（本地隧道轻量检测，未检测到时输出 `[WARN]` 而不阻塞退出码）与 `gemini_language`（检测页面 `lang` 属性，非 `en*` 时输出 `[WARN]` 提示切至 English (US)）两项检查：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.2, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
@@ -131,22 +148,44 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 ```
 
+上述示例启用 delegate、关闭 shell_exec/read_image，因此提供 10 个工具；实际数量随配置变化。
+
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
 
 `gemlatch delegate` 支持强制校验 Gemini Web 的 UI 模式与模型名称，未达标时**直接取消远端任务并以退出码 `13`（`gate_mismatch`）拒发**，避免误在普通对话或非目标模型上空耗额度：
 
-- **参数优先级**：CLI 参数（`--ui-mode` / `--web-model`） > 环境变量（`GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL`） > 默认不强制（`None`，仅做空白裁剪）。
+- **参数优先级**　批量派单按任务项、CLI、清单 `defaults`、环境变量、自动选择的顺序确定模型。单任务从 CLI 开始，跳过清单配置。`web_model` 与 `task_reasoning` 在同一层互斥。显式 `--task-reasoning` 会覆盖 `GEMLATCH_WEB_MODEL` 并要求 Task 模式。报告用 `model_source` 标明选择来源。
 - **匹配语义**：
-  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。
+  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。模式探测和切换共用同一套控件发现逻辑：优先使用 `selectors.toml` 的 `mode_button`，并兼容可见按钮、ARIA button/tab/menuitem 等语义控件；名称从精确文本、`aria-label`、`title`、显式 mode data 属性识别。控件必须位于输入区所属主区域，且可见、可操作、未禁用。当前状态由控件自身的 `aria-pressed`、`aria-selected`、`aria-current` 或明确的选中 class token 判断。发现 Task 按钮本身不会被当作已经处于 Task。
   - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
 - **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
+- **手动会话接管（`--tab-url <URL>`）**：当 Gemini Web 更新 `@` 提及菜单导致自动新开对话失败时，可在浏览器中手动打开目标会话并激活 `@<AppName>`，再传入 `--continue --tab-url "https://gemini.google.com/app/<id>"` 直接接管该标签页：
+  - 仅接受严格的 `gemini.google.com` 源（origin）URL，且仅附着到当前 CDP 中**已经打开**的标签页；
+  - 接管成功后会将目标 URL 持久化到 `delegate-session.json`，后续 `--continue` 可直接续接；
+  - 若显式传入 `--ui-mode` 或 `--web-model`，仍保持 fail-closed 门禁校验（不满足则返回退出码 `13`）。
+
+### 2.2 Task 模式推理强度
+
+- Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Hydrogen`。判断在本地完成，不会额外调用模型。
+- `--task-reasoning everyday` 手动选择 `Everyday help / Hydrogen`；`--task-reasoning deep` 手动选择 `Deeper analysis / Neon`。
+- 设置该参数会自动要求并验证 Task 模式，派发前也会重新读取页面确认模型；菜单或页面状态不匹配时拒绝发送。该参数与 `--web-model` 互斥。
+- 批处理可在 manifest 的 `defaults.task_reasoning` 或单个任务的 `task_reasoning` 中填写 `auto` / `everyday` / `deep`。自动判断是基于任务文本的本地启发式规则，任务复杂度判断可能不完全符合预期，可用 `everyday` / `deep` 手动覆盖。
+- 档位映射依赖 Gemini Web 当前菜单命名：`Everyday help` 对应 `Hydrogen`，`Deeper analysis` 对应 `Neon`；界面变更后需更新映射。
+
+若 Gemini 更新后无法发现模式控件，委派会继续 fail-closed 并返回退出码 `13`。可用 `gemlatch task probe-cdp --cdp-port 9222` 检查 `ui_mode`，或通过 `selectors.toml` 的 `mode_button` 配置经页面验证的选择器：
+
+```toml
+mode_button = ["gem-segmented-button button", "button[aria-pressed]"]
+```
+
+自定义选择器只影响控件发现；控件仍须通过可见性、可操作性、区域和选中状态检查。
 
 ```powershell
 # 同时要求处于 task 模式且使用指定模型
 gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode task --web-model Pro --format json
 ```
 
-### 2.2 `probe-cdp` 与委派报告新增字段
+### 2.3 `probe-cdp` 与委派报告新增字段
 
 `gemlatch task probe-cdp` 的 `probe` 对象、`delegate` 最终 JSON/Markdown 报告以及 `.mcp-trash/delegate-session.json` 均包含当前观测到的 `ui_mode` 与 `web_model`（不存在时在报告中自动省略）：
 
@@ -177,20 +216,41 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 }
 ```
 
-### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
+### 2.4 本机热切工作区与显式 `--unrestricted-fs` 自由模式
 
 - **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`gemlatch workspace set <PATH>` 或 `gemlatch delegate --workspace <DIR>`（以及派单脚本 `-AutoSwitchWorkspace` / `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
 - **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **`allowlist.toml`、`secret.key`、`.git`、`.mcp-trash` 与 NTFS ADS (`:`) 仍强制受保护并拒绝访问**。
 
-### 2.4 核心特性速览
+### 2.5 核心特性速览
 
 - **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
-- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
-- **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
+- **服务端验收门**　`--acceptance` 可指定命令或 `preset:<name>`。用 `--acceptance-cwd`、`--acceptance-timeout-sec` 和 `--max-acceptance-retries` 设置执行位置、超时与重试上限。只读模板 `recon`、`review` 仅接受 `--acceptance-note` 描述性标准。
+- **重试验收**　`report_task_done` 提交 `completed` 时，`acceptance_attempt` 默认为 `1`。同一轮的重复请求返回已有结果。修复后，把失败回执中的 `next_acceptance_attempt` 填入新请求的 `acceptance_attempt`。若网关中断后显示 `acceptance_pending`，请先核实命令已产生的结果，再取消并重新提交任务。
+- **终端与文件报告**　`--max-stdout-bytes` 默认 `3072`，按 UTF-8 字节计算并包含末尾换行，最低 `40`，`--detach` 最低 `112`。小预算会省略部分字段。通过 `report_path` 读取持久化报告。普通单任务用 `--report-path` 指定主报告路径。托管任务用它指定额外副本，`report_copy_error` 记录复制失败原因。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
-- **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合（单个任务项支持 `"attach": [...]` 与 `"attach_any": true/false`）。
+- **批量队列与 Swarm Mode（并发编排）**：`gemlatch delegate-batch --batch-file ... --max-parallel <1..=8>`（默认 `1`）先校验整份清单，再按依赖与并发上限派单；也可用单任务 `gemlatch delegate --concurrent` 并行起多个独立后台委派，实现任意一个任务完成即唤醒主 Agent 推进下一步（并发写任务须配合 `--isolate`，且不可与 `--force`、`--continue` 或 `--tab-url` 同用）。每条提示最多 `1 MiB`，清单与引用的任务文件合计最多 `16 MiB`。超过存储预算的提示会在 `prompt_truncated_bytes` 中记录省略的字节数。支持 `--resume <batch-id>`、`--base-ref <ref>`、`--export-patch-only`、`--share-cargo-target` 与 `--stop-on-error`。可用 `gemlatch task batch-status [<batch-id>]` 查看断点进度，用 `gemlatch task batch-cancel <batch-id> [--abort-inflight]` 取消批次。遇到模型限流（`15`）、登录拦截、CAPTCHA 或 Allow/Deny 确认卡片（`4`）时，新任务派发会立即暂停以等待人工处理。批报告写入指定路径失败时会尝试默认目录，`report_error` 保留原因，`report_path` 指向成功保存的文件。
+- **批次上下文与分阶段指标**：`defaults.context_files` 为整批提供路径列表，单项 `context_files` 可覆盖（显式空数组可禁用默认值）。路径按任务实际工作区做遍历、规范路径和符号链接越界检查，再复用单任务的脱敏预览与字节预算。报告和 checkpoint 记录 `queue_wait_ms`、`cdp_dispatch_wait_ms`、`generation_ms`、`mcp_tool_calls`、`mcp_tool_time_ms`、`acceptance_ms`、`total_ms`；批报告另含汇总与墙钟时间。
+- **宿主 MCP 编排**：本机宿主可用 `batch_submit` 持久化清单并启动后台调度器，然后用 `batch_wait` 以 `next_token` 长轮询状态变化，一次读取摘要、逐项状态和预算内的已完成结果；`batch_status` 用于即时读取，`batch_cancel` 复用持久取消路径。该入口固定在 loopback，不支持由 Gemini Web 来源发现或调用；为保持 safe-by-default，走 MCP 提交的验收命令只允许 `preset:<name>`，任意 shell 验收仍须由操作者通过 CLI 清单配置。
 
-### 2.5 本地图片与文档附件（`--attach` / `--attach-any`）
+- **批次摘要与归档**　`gemlatch task batch-status [<batch-id>] --summary` 输出状态、任务总数、各状态数量和暂停原因。完整历史超过 16 MiB 时，可先看摘要，再按批次查看详情。脱敏并编码后达到 64 KiB 的 v2 清单存放在 `.runtime/<port>/batches/<sha256>.manifest`。归档时保留整个目录，恢复时网关与调度器会校验清单哈希。
+- **可复现效率基准**　真实 Gemini Web 使用 `python scripts/swarm_benchmark.py --gemlatch <bin> --provider real-gemini --gateway-port 3006 --mention <AppName> --parallel 1 2 4 --repetitions 3`：脚本挂载已登录并接通隧道的运行中网关，临时通过 `/local/workspace` 切到固定基准仓库，结束后在 `finally` 恢复原工作区，并把 `--mention` 透传给 `delegate-batch`；`real-gemini` 必须显式提供 `--gateway-port` 与 `--mention`。只有 `--provider mock-cdp` 才可自启临时隔离网关，仅用于验证测量管线；输出 4 项固定任务、最近秩中位数/P95、成功率、人工介入（退出码 `3`/`4`、`send_state_unknown`、批次或单项暂停）与仅统计成功任务的每成功任务 MCP 调用数。Mock 结果不能证明真实 Gemini 的并发收益。
+
+#### Swarm Mode 清单 v2 字段与隔离保障
+
+- **Manifest v2 字段**：
+  - 顶层：`max_parallel`（`1..=8`，默认 `1`）、`base_ref`（固定批次共享 `base_head`）、`batch_id`、`stop_on_error`、`defaults`、`tasks`。
+  - 任务项：除保留 `mode: "new" | "continue"`、`attach`、`attach_any` 等既有字段外，新增 `access: "read_only" | "write"`、`isolate`、`base_ref`、`export_patch_only`、`share_cargo_target`、`allow_write`、`forbid_write`、`depends_on`（DAG 前置依赖 task ID 列表）、`exclusive_group`（同组互斥，不并发调度）。
+- **隔离与可靠性保障**：
+  - **单一 MCP 端点与 `task_id` 路由**：所有并发 worker 复用同一 `/mcp/{secret_key}` 端点；在 Swarm Mode 下，MCP 工具调用强制要求携带可选 `task_id` 参数以精确路由到对应任务上下文与工作树。
+  - **固定共享 `base_head` 与工作树写根围栏**：隔离任务基于统一的 `base_head` 检出独立 `git worktree`；即便在 `--unrestricted-fs` 下，写入围栏仍严格限制在各自任务分配的工作树根内。
+  - **CDP 标签页租约与 UI 派发锁**：自动为并发任务分配独立的 Chrome CDP 标签页租约，并通过浏览器 UI 派发锁串行化输入/上传/发送等关键前端交互，防止多标签页抢占焦点。
+  - **按任务持久化状态与断点恢复**：每个任务拥有独立会话文件（`.mcp-trash/delegate-sessions/<task_id>.json`）以及独立租约、心跳健康检查与恢复流程；批次断点持久化在 `.runtime/<port>/batches/<batch_id>.json`，支持 `--resume <batch-id>` 续跑。
+  - 用 --resume 恢复时可以降低并发数。降到 1 仍沿用原工作树隔离策略和固定的 base_head。每个批次同时只允许一个调度进程，已取消的批次不能续跑。
+  - 若登录或审批在发送前中断，人工处理后可恢复网关确认已结束且未发送的任务。保留了工作树的任务需单独处理。新版会校验保存清单的哈希，旧版检查点在续跑时自动升级。
+  - **`send_state_unknown` 防重放保护**：若某任务在发送阶段中断导致发送状态不确定，网关会将其标记为 `send_state_unknown` 并禁止自动重放，避免重复提交副作用。
+- **平台并发风险声明**：`--max-parallel`（默认 `1`，总上限 `8`）与 `--concurrent` 仅为 GemLatch 本地的工程并发上限（建议只读 Hydrogen 用 `4–6`、隔离写任务用 `2–4`、Neon 用 `2–3`）；**Google 并不保证或允许任何特定的多标签页并发数**，平台限流与风控阈值会动态变化。任何限流（`15`）、CAPTCHA、登录提示或 Allow/Deny 确认卡片（`4`）都会立即暂停新批次派发，交由人工处理。
+
+### 2.6 本地图片与文档附件（`--attach` / `--attach-any`）
 
 由于 Gemini Web Developer Mode 云端 MCP 桥当前会剥离 MCP 工具返回的 `ImageContent` 图像块，需要在 Gemini 网页端查看本机图片、截图、PDF 或文档时，请直接通过模式二原生附件通道上传：
 
@@ -217,7 +277,7 @@ gemlatch delegate --prompt "检查临时日志" --attach C:\temp\debug.log --att
 | `1` | `local_error` | 本地参数或脚本前置错误 |
 | `2` | `failed` | Gemini Web 回报失败，或服务端 `--acceptance` 耗尽重试仍未通过 |
 | `3` | `needs_input` | Gemini Web 提出澄清问题（见 `questions` / `web_reply_excerpt`） |
-| `4` | `needs_human` | 登录过期、人机校验或 Allow/Deny 确认卡片超时，需切去 Chrome 人工处理 |
+| `4` | `needs_human` | 检测到登录过期、人机校验或 Allow/Deny 确认卡片后立即返回，需切到 Chrome 人工处理。`--approval-timeout-sec` 保留用于兼容旧命令 |
 | `5` | `timed_out` | 超过 `--timeout-sec` |
 | `6` | `cancelled` | 任务被取消（`task cancel` 或 `Ctrl+C`） |
 | `7` | `completed_unreported` | Web 停止生成但未调用 `report_task_done`（默认不采信文本中的 `GEMLATCH_DONE:`；仅在显式开启 `--allow-text-sentinel`、`task_id` 匹配且未配置服务端 `--acceptance` 门时作为兜底生效），可查看 `web_reply_excerpt` |
@@ -237,7 +297,8 @@ input = ['div.ql-editor[contenteditable="true"]', 'rich-textarea [contenteditabl
 send_button = ['button[aria-label*="Send"]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]', 'button[data-test-id="send-button"]', 'button.send-button']
 stop_button = ['button[aria-label*="Stop"]', 'button[aria-label*="停止"]', 'button[data-test-id="stop-button"]', 'button.stop-button']
 assistant_message = ['model-response', 'message-content', '[data-test-id*="model-response"]', '.model-response-text']
-mention_option = ['[role="option"]', '[role="menuitem"]', 'mat-option', '.mention-item']
+mention_option = ['.at-mentions-v2-item', '.cdk-overlay-container [role="menuitem"]', '.cdk-overlay-container [role="option"]', '[role="option"]', '[role="menuitem"]', 'mat-option', '.mention-item', 'gem-menu-item']
+mention_chip = ['[data-at-mention-chip="true"]', '[data-chip-raw-text]', '.inline-chip-pill', '.inline-chip', '[contenteditable="false"][data-mention]', '[data-mention]', '[contenteditable="false"]', '[class*="mention"]', '[class*="chip"]', '[aria-selected="true"]']
 approval_button = ['button[aria-label*="Allow"]', 'button[aria-label*="允许"]', 'button[data-test-id*="allow"]']
 mode_button = ['gem-segmented-button button', 'button[aria-pressed]']
 model_picker = ['button[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker"]']
@@ -259,16 +320,16 @@ attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]',
 
 脚本会绕过代理检查 `/health`（不可达返回 `10`），并校验目标目录（越出 `gateway_root` 返回 `11`）。目标目录位于 `gateway_root` 的子目录且传了 `-Acceptance` / `--acceptance` 时，脚本默认用仓库相对路径填充 `--acceptance-cwd`。`-AutoSwitchWorkspace` / `--auto-switch-workspace` 支持单任务与 `-BatchFile` / `--batch-file` 模式热切工作区。
 
-脚本支持 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`。可通过 `GEMLATCH_WEB_MODEL` 或参数指定模型。
+脚本支持 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `-Resume` / `-MaxParallel` / `--ui-mode` / `--web-model`（Bash 对应 `--resume` / `--max-parallel` 等）。可通过 `GEMLATCH_WEB_MODEL` 或参数指定模型。PowerShell 的 `-TaskReasoning` 和 Bash 的 `--task-reasoning` 均支持 `auto`、`everyday`、`deep`，适用于单任务和批处理。传入 `-Resume <batch_id>`（或 `--resume <batch_id>`）时无需指定 `-BatchFile` 即可进入批处理模式。
 
-单任务模式还透传 `-Isolate` / `--isolate`、`-BaseRef` / `--base-ref`、`-ExportPatchOnly` / `--export-patch-only`、`-ShareCargoTarget` / `--share-cargo-target`、`-Detach` / `--detach`、`-AllowWrite` / `--allow-write` 和 `-ForbidWrite` / `--forbid-write`。PowerShell 可用数组传入多个路径模式，Bash 可重复传入相应选项。前台新对话遇到输入框冷启动超时（退出码 `1` 或 `12`）时，脚本会自动重试一次。
+单任务与批处理模式均透传 `-BaseRef` / `--base-ref`、`-ExportPatchOnly` / `--export-patch-only`、`-ShareCargoTarget` / `--share-cargo-target`；单任务模式还透传 `-TabUrl` / `--tab-url`（自动转为 `--continue --tab-url <url>` 接管已有会话，若显式同时传 `-Mode new` / `--mode new` 会立即报错 `conflicting_tab_url_mode`）、`-Isolate` / `--isolate`、`-Detach` / `--detach`、`-AllowWrite` / `--allow-write` 和 `-ForbidWrite` / `--forbid-write`。PowerShell 可用数组传入多个路径模式，Bash 可重复传入相应选项。前台新对话遇到输入框冷启动超时（退出码 `1` 或 `12`）时，脚本会自动重试一次。
 
 ## 6. FAQ：为什么 Gemini 网页端会一直弹 Allow / Deny 授权窗口？如何减少弹窗？
 
 ### 为什么会弹窗？
 这是 **Google Gemini Developer Mode 的原生安全机制**：
-- 声明了 `readOnlyHint: true` 的只读工具（`workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff`、`get_pending_task`）默认 **0 弹窗**自动放行；
-- 写文件工具（`safe_patch`、`rollback_last`）和执行命令工具（`scoped_exec`、`shell_exec`）会被 Gemini 网页端强制拦截并弹出 **Allow / Deny** 确认卡片；
+- `workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff` 声明 `readOnlyHint: true`。网页端决定何时显示确认卡片。
+- `get_pending_task` 首次交付时会领取任务，后续调用返回活动任务。`report_task_done` 会记录任务状态，并可能执行验收命令。两者与 `safe_patch`、`rollback_last`、`scoped_exec`、`shell_exec` 均可能触发确认。
 - **GemLatch 合规红线**：严禁通过 CDP 自动代点 Allow 或绕过安全确认卡片。检测到 Allow / Deny 确认卡片时，CLI 会即时在终端响铃提示并在桌面端弹出提醒通知（不会自动点击，设置 `GEMLATCH_NO_NOTIFY=1` 可静音桌面通知）。
 
 ### 如何合规减少弹窗？
@@ -285,8 +346,17 @@ gemlatch delegate --isolate --detach --task-file task.md --allow-write "src/**" 
 gemlatch wait <task_id> --timeout 600 --format json
 ```
 
-隔离 checkout 在系统缓存目录中从 `HEAD` 或 `--base-ref` 建立。原工作区的未提交改动不会进入 checkout。网关同一时刻持有一个租约，隔离期间外部工作区切换返回 `409 workspace_conflict`。`--share-cargo-target` 可复用原仓库的 Cargo 构建目录。
+隔离 checkout 在系统缓存目录中从 `HEAD` 或 `--base-ref` 建立。原工作区的未提交改动不会进入 checkout。网关同一时刻持有一个租约，隔离期间外部工作区切换返回 `409 workspace_conflict`。默认的 Cargo 构建目录位于 checkout 外，每个任务独占。移除 worktree 后，网关核对目录归属并清理构建产物。`--share-cargo-target` 可复用原仓库的 Cargo 构建目录。
 
-成功改动提交到 `gemlatch/<task_id>`，报告包含 `commit_sha`、`diff_stat` 和 `merge_command`。可用 `--export-patch-only` 导出文本补丁，含脱敏标记的补丁仅供检查。失败改动保存在网关的 `.runtime/<port>/reports/<task_id>.failed.patch`，避免在原仓库生成未跟踪文件。完整报告和冷却状态同样位于网关的 `.runtime/<port>/`。
+成功交付生成以任务 base 为父提交的单个完整提交，报告包含 `commit_sha`、`delivery_tree`、`diff_stat` 和 `merge_command`。此提交由 `refs/gemlatch/deliveries/<task_id>` 保持可达，原隔离分支历史不被重写。多提交和剩余未提交变更一起参与交付；子目录任务只交付约定目录内的内容。base 不再是 HEAD 的祖先、分支变化或验证失败时，不返回交付命令并保留 worktree。
+
+`--export-patch-only` 支持文本和二进制新增、修改及删除。`delivery_patch_path` 指向经过应用验证的原始交付补丁，位于 `.runtime/<port>/reports/recovery/<task_id>/`；在具有相同 base 的仓库中使用 `git apply --binary <delivery_patch_path>` 应用。`recovery_path` 指向完整 worktree 恢复补丁，包含交付范围外及被 Git 忽略的普通文件；`recovery_sha256` 是校验值。运行时目录和快照垃圾目录不参与此类 Git 交付。普通 `patch_path` 用于检查；`patch_applicable=false` 表示已脱敏或缺少二进制 payload，不能用于恢复。
+
+原始恢复产物可能含秘密，不经过文本脱敏，不应上传、粘贴到 MCP 报告或提供给不受信任调用方。其目录在 Unix 下限制为当前用户访问（0700，文件 0600），Windows 下取消继承权限并授予当前用户 SID 完全控制。它们一直保留，直到用户确认交付或恢复完成后显式清理。对外检查补丁执行脱敏且不包含 Git 二进制编码内容。 捕获和验证通过临时 Git index 完成，文件内容也会成为原仓库对象库中的 Git blob，因此原仓库及其 `.git` 目录必须属于相同受信任的本地访问边界；恢复目录权限不能隔离已共享的 Git 对象库。
+
+清理 worktree 前会重新捕获内容，验证持久化 manifest、产物哈希，并将恢复补丁应用到独立 Git index，比较完整树。`artifact_status=verified` 表示产物验证成功；`empty` 表示没有变更；`worktree_retained` 表示保全、交付或验证失败，`retained_worktree` 和 `preservation_error` 给出位置和原因。导出超过 8 MiB、写入失败、恢复校验失败或收集后发生新修改时，自动清理被阻止。解除磁盘、权限或大小限制并重新成功收集后才可重试清理，不能只删除错误标记。完整报告和冷却状态仍位于 `.runtime/<port>/`。
+
 
 `--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。
+
+任务本身完成后，若隔离产物的保全或交付失败，`delivery_incomplete` 会使退出码变为 `1`。按报告中的 `retained_worktree` 和 `preservation_error` 处理。`worker_error` 记录执行器异常，`report_copy_error` 记录额外副本失败。`wait` 会等待副本结果最多 15 秒。较早的托管任务归档到任务库旁的 `tasks.archive/`，仍可按原任务 ID 查询。普通任务的历史按最近 20 条终态记录轮换。

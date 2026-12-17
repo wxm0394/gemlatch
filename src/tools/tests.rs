@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod mcp_tests {
     use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+    use crate::task_bus::{SubmitTaskRequest, TaskBus, TaskTemplate};
     use crate::tools::{
         AgentTools, CodeSearchArgs, McpServer, acceptance_guard_timeout_ms, tool_definitions,
     };
@@ -33,6 +34,285 @@ mod mcp_tests {
             .unwrap()
             .with_shell_exec(true);
         (directory, McpServer::new(core, ExecutionGuard::new()))
+    }
+
+    #[test]
+    fn json_tool_results_preserve_text_and_expose_structured_content() {
+        let success = super::super::ToolOutput::json(
+            serde_json::json!({"has_task": true, "task_id": "task_demo"}).to_string(),
+        )
+        .into_result();
+        let success = serde_json::to_value(success).unwrap();
+        assert_eq!(success["structuredContent"]["has_task"], true);
+        assert_eq!(success["structuredContent"]["task_id"], "task_demo");
+        assert!(success["content"][0]["text"].as_str().is_some());
+        assert_ne!(success["isError"], true);
+
+        let failure = super::super::ToolOutput::failure("task_id is missing", true).into_result();
+        let failure = serde_json::to_value(failure).unwrap();
+        assert_eq!(failure["isError"], true);
+        assert_eq!(failure["structuredContent"]["error"], "task_id is missing");
+        assert!(
+            failure["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("task_id is missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_task_payload_includes_bounded_sanitized_batch_context() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/context.txt"),
+            "let token = \"context-value\";\n",
+        )
+        .unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let task = bus
+            .submit_task(SubmitTaskRequest {
+                prompt: "Inspect the provided context".into(),
+                mode: None,
+                constraints: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                acceptance_commands: Vec::new(),
+                acceptance_cwd: None,
+                acceptance_timeout_sec: None,
+                max_acceptance_retries: None,
+                template: None,
+                context_files: vec!["src/context.txt".into()],
+                allowed_write_globs: Vec::new(),
+                forbidden_paths: Vec::new(),
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                allow_concurrent: false,
+                require_task_id: false,
+                force: false,
+            })
+            .unwrap();
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        let payload: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(payload["context_files"][0], "src/context.txt");
+        assert_eq!(
+            payload["context"][0]["text"],
+            "let token = \"context-value\";\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_task_payload_omits_sensitive_batch_context() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".env"), "GEMLATCH_TEST_SECRET=must-not-leak\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let task = bus
+            .submit_task(SubmitTaskRequest {
+                prompt: "Inspect without leaking sensitive context".into(),
+                mode: None,
+                constraints: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                acceptance_commands: Vec::new(),
+                acceptance_cwd: None,
+                acceptance_timeout_sec: None,
+                max_acceptance_retries: None,
+                template: Some(TaskTemplate::Recon),
+                context_files: vec![".env".into()],
+                allowed_write_globs: Vec::new(),
+                forbidden_paths: Vec::new(),
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                allow_concurrent: false,
+                require_task_id: false,
+                force: false,
+            })
+            .unwrap();
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        assert!(!response.contains("must-not-leak"), "{response}");
+        let payload: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(
+            payload
+                .get("context")
+                .and_then(|v| v.as_array())
+                .is_none_or(Vec::is_empty),
+            "{payload}"
+        );
+        assert_eq!(
+            payload["context_omitted"][0]["reason"],
+            "missing or unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_isolated_readonly_task_blocks_mutation_tools_but_keeps_reads_available() {
+        use crate::task_bus::{FinalizeTaskRequest, TaskStatus};
+        use crate::tools::{
+            PatchEdit, RollbackLastArgs, SafePatchArgs, ScopedExecArgs, ShellExecArgs,
+        };
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("note.txt"), "Inspect this read-only content").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_shell_exec(true)
+            .with_task_bus(bus.clone());
+        let cancel = CancellationToken::new();
+
+        for (template, label) in [
+            (TaskTemplate::Recon, "recon"),
+            (TaskTemplate::Review, "review"),
+        ] {
+            let mut request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+                "prompt": "Inspect only",
+                "template": label
+            }))
+            .unwrap();
+            request.template = Some(template);
+            let task = bus.submit_task(request).unwrap();
+
+            assert!(core.check_mutation().is_err());
+
+            let patch_err = core
+                .safe_patch(
+                    SafePatchArgs {
+                        edits: vec![
+                            PatchEdit {
+                                path: "note.txt".into(),
+                                old_str: "Inspect".into(),
+                                new_str: "Mutated".into(),
+                                expect: None,
+                                expected_sha256: None,
+                                create: false,
+                            },
+                            PatchEdit {
+                                path: "new.txt".into(),
+                                old_str: String::new(),
+                                new_str: "created".into(),
+                                expect: None,
+                                expected_sha256: None,
+                                create: true,
+                            },
+                        ],
+                        verify: None,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            assert!(patch_err.starts_with("[ERROR]"), "{patch_err}");
+            assert_eq!(
+                fs::read_to_string(root.join("note.txt")).unwrap(),
+                "Inspect this read-only content"
+            );
+            assert!(!root.join("new.txt").exists());
+
+            let rollback_err = core.rollback_last(RollbackLastArgs::default()).await;
+            assert!(rollback_err.starts_with("[ERROR]"), "{rollback_err}");
+
+            let scoped_err = core
+                .scoped_exec(
+                    ScopedExecArgs {
+                        preset: "cargo_check".into(),
+                        args: None,
+                        timeout_ms: None,
+                        compact: None,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            assert!(scoped_err.starts_with("[ERROR]"), "{scoped_err}");
+
+            let shell_err = core
+                .shell_exec(
+                    ShellExecArgs {
+                        command: "echo should_not_run > ran.txt".into(),
+                        subpath: None,
+                        shell: None,
+                        timeout_ms: None,
+                        compact: None,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            let shell_json: serde_json::Value = serde_json::from_str(&shell_err).unwrap();
+            assert!(shell_json["error"].as_str().is_some(), "{shell_err}");
+            assert!(!root.join("ran.txt").exists());
+
+            assert!(
+                core.code_search(CodeSearchArgs {
+                    pattern: "Inspect".into(),
+                    subpath: None,
+                    glob: None,
+                    context: Some(0),
+                    max_hits: Some(1),
+                })
+                .contains("Inspect")
+            );
+
+            bus.finalize_task(
+                &task.task_id,
+                FinalizeTaskRequest {
+                    status: TaskStatus::Completed,
+                    summary: None,
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    abort_inflight: false,
+                    approval_card: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let after_done = core
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "note.txt".into(),
+                        old_str: "Inspect".into(),
+                        new_str: "Updated".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                cancel,
+            )
+            .await;
+        assert!(after_done.starts_with("[SNAPSHOT]"), "{after_done}");
     }
 
     #[test]
@@ -186,7 +466,9 @@ mod mcp_tests {
         request.arguments = Some(
             serde_json::from_value(serde_json::json!({
                 "command": "Start-Sleep -Seconds 21; [Console]::Write('completed after 20s')",
-                "timeout_ms": 25_000,
+                // Keep execution above the ordinary 20s guard, with enough
+                // allowance for PowerShell startup on a loaded Windows runner.
+                "timeout_ms": 60_000,
             }))
             .unwrap(),
         );
@@ -495,7 +777,7 @@ mod mcp_tests {
                     ReadImageArgs {
                         path: file.into(),
                         max_bytes: None,
-                        ocr: Some(false),
+                        ocr: None,
                     },
                     &cancel,
                 )
@@ -527,7 +809,7 @@ mod mcp_tests {
                     ReadImageArgs {
                         path: bad.into(),
                         max_bytes: None,
-                        ocr: Some(false),
+                        ocr: None,
                     },
                     &cancel,
                 )
@@ -542,7 +824,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "base.jpg".into(),
                     max_bytes: Some(0),
-                    ocr: Some(false),
+                    ocr: None,
                 },
                 &cancel,
             )
@@ -553,7 +835,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "base.jpg".into(),
                     max_bytes: Some(8 * 1024 * 1024 + 1),
-                    ocr: Some(false),
+                    ocr: None,
                 },
                 &cancel,
             )
@@ -564,7 +846,7 @@ mod mcp_tests {
                 ReadImageArgs {
                     path: "big.png".into(),
                     max_bytes: Some(1024),
-                    ocr: Some(false),
+                    ocr: None,
                 },
                 &cancel,
             )
@@ -617,264 +899,265 @@ mod mcp_tests {
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
         );
     }
-}
-
-#[cfg(test)]
-mod optimization_tests {
-    use crate::tools::{
-        AgentTools, CodeOutlineArgs, GetPendingTaskArgs, PatchEdit, SafePatchArgs, ToolOptions,
-        tool_definitions_with_options,
-    };
-    use tokio_util::sync::CancellationToken;
 
     #[test]
-    fn readonly_hints_all_overrides_mutating_tool_annotations() {
-        let default_defs = tool_definitions_with_options(ToolOptions {
+    fn worker_tools_advertise_task_id_but_batch_orchestration_does_not() {
+        let defs = crate::tools::tool_definitions_with_options(crate::tools::ToolOptions {
             allow_shell_exec: true,
             enable_delegate: true,
             allow_read_image: true,
             readonly_hints_all: false,
         });
-        let safe_patch_default = default_defs
-            .iter()
-            .find(|t| t.name == "safe_patch")
-            .expect("safe_patch definition");
-        let wire_default = serde_json::to_value(safe_patch_default).unwrap();
-        assert_eq!(wire_default["annotations"]["readOnlyHint"], false);
-        assert_eq!(wire_default["annotations"]["destructiveHint"], true);
-
-        let hinted_defs = tool_definitions_with_options(ToolOptions {
-            allow_shell_exec: true,
-            enable_delegate: true,
-            allow_read_image: true,
-            readonly_hints_all: true,
-        });
-        for tool in &hinted_defs {
-            let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(
-                wire["annotations"]["readOnlyHint"], true,
-                "tool {}",
-                tool.name
-            );
-            assert_eq!(
-                wire["annotations"]["destructiveHint"], false,
-                "tool {}",
-                tool.name
-            );
+        assert!(!defs.is_empty());
+        for tool in &defs {
+            let props = tool
+                .input_schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("tool {} missing properties object", tool.name));
+            if matches!(
+                tool.name.as_ref(),
+                "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel"
+            ) {
+                assert!(
+                    !props.contains_key("task_id"),
+                    "host batch tool {} must not inherit the worker task_id",
+                    tool.name
+                );
+            } else {
+                assert!(
+                    props.contains_key("task_id"),
+                    "worker tool {} missing task_id in inputSchema.properties",
+                    tool.name
+                );
+            }
         }
     }
 
     #[tokio::test]
-    async fn writes_paused_blocks_mutations_and_resumes_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("repo");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("note.txt"), "before\n").unwrap();
+    async fn swarm_routing_isolates_concurrent_worktrees_and_fails_closed() {
+        let dir = tempdir().unwrap();
+        let default_root = dir.path().join("default");
+        let wt_a = dir.path().join("wt_a");
+        let wt_b = dir.path().join("wt_b");
+        fs::create_dir_all(&default_root).unwrap();
+        fs::create_dir_all(&wt_a).unwrap();
+        fs::create_dir_all(&wt_b).unwrap();
+        fs::write(wt_a.join("file.txt"), "alpha-only\n").unwrap();
+        fs::write(wt_b.join("file.txt"), "beta-only\n").unwrap();
         let allowlist = dir.path().join("allowlist.toml");
-        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
 
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        tools.set_writes_paused(true);
-        assert!(tools.is_writes_paused());
-
-        let blocked = tools
-            .safe_patch(
-                SafePatchArgs {
-                    edits: vec![PatchEdit {
-                        path: "note.txt".into(),
-                        old_str: "before".into(),
-                        new_str: "after".into(),
-                        expect: None,
-                        expected_sha256: None,
-                        create: false,
-                    }],
-                    verify: None,
-                },
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(blocked.contains("writes are currently paused"), "{blocked}");
-        assert_eq!(
-            std::fs::read_to_string(root.join("note.txt")).unwrap(),
-            "before\n"
-        );
-
-        tools.set_writes_paused(false);
-        let resumed = tools
-            .safe_patch(
-                SafePatchArgs {
-                    edits: vec![PatchEdit {
-                        path: "note.txt".into(),
-                        old_str: "before".into(),
-                        new_str: "after".into(),
-                        expect: None,
-                        expected_sha256: None,
-                        create: false,
-                    }],
-                    verify: None,
-                },
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(!resumed.starts_with("[ERROR]"), "{resumed}");
-        assert_eq!(
-            std::fs::read_to_string(root.join("note.txt")).unwrap(),
-            "after\n"
-        );
-    }
-
-    #[test]
-    fn code_outline_supports_python_go_and_cpp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ws");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(
-            root.join("mod.py"),
-            "class Hero:\n    def strike(self):\n        return 1\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("srv.go"), "package main\nfunc Serve() {}\n").unwrap();
-        std::fs::write(
-            root.join("core.cpp"),
-            "class Unit {\npublic:\n    int hp() { return 10; }\n};\n",
-        )
-        .unwrap();
-        let allowlist = dir.path().join("allowlist.toml");
-        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        let out = tools.code_outline(CodeOutlineArgs {
-            subpath: None,
-            max_files: Some(20),
-        });
-        assert!(out.contains("mod.py:"), "{out}");
-        assert!(out.contains("class Hero"), "{out}");
-        assert!(out.contains("srv.go:"), "{out}");
-        assert!(out.contains("func Serve()"), "{out}");
-        assert!(out.contains("core.cpp:"), "{out}");
-        assert!(out.contains("class Unit"), "{out}");
-    }
-
-    #[test]
-    fn get_pending_task_preloads_compact_repo_map() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ws");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/app.py"), "def main():\n    pass\n").unwrap();
-        let allowlist = dir.path().join("allowlist.toml");
-        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-
-        let tools = AgentTools::new(&root, &allowlist)
+        let bus = std::sync::Arc::new(TaskBus::load(&default_root).unwrap());
+        let default_tools = AgentTools::new(&default_root, &allowlist)
             .unwrap()
-            .with_delegate(true)
-            .unwrap();
-        let bus = tools.task_bus().unwrap();
-        let task = bus
-            .submit_task(crate::task_bus::SubmitTaskRequest {
-                prompt: "Inspect app".into(),
-                mode: Some("new".into()),
-                constraints: vec![],
-                acceptance_criteria: vec![],
-                acceptance_commands: vec![],
-                acceptance_cwd: None,
-                acceptance_timeout_sec: None,
-                max_acceptance_retries: None,
-                template: None,
-                context_files: vec![],
-                allowed_write_globs: vec![],
-                forbidden_paths: vec![],
-                managed: None,
-                lease_owner: None,
-                workspace_root: None,
-                review_feedback: None,
-                base_head: None,
-                batch_id: None,
-                batch_index: None,
-                force: false,
-            })
-            .unwrap();
-
-        let resp = tools.get_pending_task(GetPendingTaskArgs {
-            task_id: Some(task.task_id),
-        });
-        let val: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        let map = val["repo_map"].as_str().unwrap_or("");
-        assert!(map.contains("[TREE depth=2]"), "{resp}");
-        assert!(map.contains("src/"), "{resp}");
-        assert!(map.contains("app.py"), "{resp}");
-    }
-
-    #[test]
-    fn ops_allowlist_example_is_strictly_read_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ws");
-        std::fs::create_dir(&root).unwrap();
-        let allowlist = dir.path().join("allowlist.ops.toml");
-        std::fs::write(
-            &allowlist,
-            include_str!("../../examples/allowlist.ops.toml"),
-        )
+            .with_task_bus(bus.clone());
+        let req_a: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "task A",
+            "allow_concurrent": true,
+            "require_task_id": true
+        }))
         .unwrap();
+        let req_b: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "task B",
+            "allow_concurrent": true,
+            "require_task_id": true
+        }))
+        .unwrap();
+        let rec_a = bus.submit_task(req_a).unwrap();
+        let rec_b = bus.submit_task(req_b).unwrap();
 
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        assert!(!tools.allow_shell_exec());
-        assert!(tools.task_bus().is_some());
-        assert!(tools.readonly_hints_all());
-        let presets = tools.executor.preset_names();
-        assert!(presets.len() >= 10, "expected ops presets: {presets:?}");
-        for name in &presets {
-            assert!(
-                tools.executor.preset_is_read_only(name),
-                "ops preset '{name}' must be read_only = true"
+        let tools_a = AgentTools::new(&wt_a, &allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone())
+            .with_bound_task(rec_a.task_id.clone())
+            .with_write_confinement(true);
+        let tools_b = AgentTools::new(&wt_b, &allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone())
+            .with_bound_task(rec_b.task_id.clone())
+            .with_write_confinement(true);
+
+        let registry: crate::tools::TaskToolsRegistry =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::from([
+                (rec_a.task_id.clone(), std::sync::Arc::new(tools_a)),
+                (rec_b.task_id.clone(), std::sync::Arc::new(tools_b)),
+            ])));
+        let server = McpServer::from_shared_with_registry(
+            std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(default_tools))),
+            registry.clone(),
+            ExecutionGuard::new(),
+            crate::tools::ToolOptions {
+                allow_shell_exec: false,
+                enable_delegate: true,
+                allow_read_image: false,
+                readonly_hints_all: false,
+            },
+        );
+        let cancel = CancellationToken::new();
+
+        let call_read = |tid: Option<&str>| {
+            let mut args = serde_json::Map::new();
+            args.insert(
+                "items".into(),
+                serde_json::json!([{"path": "file.txt", "start_line": 1, "end_line": 5}]),
             );
-        }
+            if let Some(id) = tid {
+                args.insert("task_id".into(), serde_json::Value::String(id.into()));
+            }
+            CallToolRequestParams::new("batch_read").with_arguments(args)
+        };
+
+        let resp_a = server
+            .guarded_call(call_read(Some(&rec_a.task_id)), cancel.clone())
+            .await
+            .unwrap();
+        let wire_a = serde_json::to_value(ServerResult::from(resp_a)).unwrap();
+        let text_a = wire_a["content"][0]["text"].as_str().unwrap();
+        assert_ne!(wire_a["isError"], true, "{text_a}");
+        assert!(text_a.contains("alpha-only") && !text_a.contains("beta-only"));
+
+        let resp_b = server
+            .guarded_call(call_read(Some(&rec_b.task_id)), cancel.clone())
+            .await
+            .unwrap();
+        let wire_b = serde_json::to_value(ServerResult::from(resp_b)).unwrap();
+        let text_b = wire_b["content"][0]["text"].as_str().unwrap();
+        assert_ne!(wire_b["isError"], true, "{text_b}");
+        assert!(text_b.contains("beta-only") && !text_b.contains("alpha-only"));
+
+        let mut patch_args = serde_json::Map::new();
+        patch_args.insert("task_id".into(), serde_json::json!(rec_a.task_id));
+        patch_args.insert(
+            "edits".into(),
+            serde_json::json!([{
+                "path": "file.txt",
+                "old_str": "alpha-only",
+                "new_str": "alpha-patched"
+            }]),
+        );
+        let patch_resp = server
+            .guarded_call(
+                CallToolRequestParams::new("safe_patch").with_arguments(patch_args),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let patch_wire = serde_json::to_value(ServerResult::from(patch_resp)).unwrap();
+        assert_ne!(patch_wire["isError"], true, "{patch_wire}");
+        assert_eq!(
+            fs::read_to_string(wt_a.join("file.txt")).unwrap(),
+            "alpha-patched\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt_b.join("file.txt")).unwrap(),
+            "beta-only\n"
+        );
+
+        let missing = server
+            .guarded_call(call_read(None), cancel.clone())
+            .await
+            .unwrap();
+        let missing_wire = serde_json::to_value(ServerResult::from(missing)).unwrap();
+        assert_eq!(missing_wire["isError"], true);
+        assert!(
+            missing_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("task_id is required")
+        );
+
+        let unknown = server
+            .guarded_call(call_read(Some("t_unknown")), cancel.clone())
+            .await
+            .unwrap();
+        let unknown_wire = serde_json::to_value(ServerResult::from(unknown)).unwrap();
+        assert_eq!(unknown_wire["isError"], true);
+        assert!(
+            unknown_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown task_id")
+        );
+
+        bus.cancel_task(&rec_b.task_id).unwrap();
+        registry.write().unwrap().remove(&rec_b.task_id);
+        let terminal = server
+            .guarded_call(call_read(Some(&rec_b.task_id)), cancel)
+            .await
+            .unwrap();
+        let terminal_wire = serde_json::to_value(ServerResult::from(terminal)).unwrap();
+        assert_eq!(terminal_wire["isError"], true);
+        assert!(
+            terminal_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("already finalized")
+        );
     }
 
-    #[test]
-    fn get_pending_task_ops_template_preloads_ops_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ws");
-        std::fs::create_dir(&root).unwrap();
-        let allowlist = dir.path().join("allowlist.ops.toml");
-        std::fs::write(
-            &allowlist,
-            include_str!("../../examples/allowlist.ops.toml"),
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn isolated_unrestricted_agent_tools_rejects_external_write() {
+        let dir = tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let external_existing = outside.join("secret.txt");
+        let external_new = outside.join("new.txt");
+        fs::write(&external_existing, "untouched").unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
 
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        let bus = tools.task_bus().unwrap();
-        let task = bus
-            .submit_task(crate::task_bus::SubmitTaskRequest {
-                prompt: "Investigate failed service".into(),
-                mode: Some("new".into()),
-                constraints: vec![],
-                acceptance_criteria: vec![],
-                acceptance_commands: vec![],
-                acceptance_cwd: None,
-                acceptance_timeout_sec: None,
-                max_acceptance_retries: None,
-                template: Some(crate::task_bus::TaskTemplate::Ops),
-                context_files: vec![],
-                allowed_write_globs: vec![],
-                forbidden_paths: vec![],
-                managed: None,
-                lease_owner: None,
-                workspace_root: None,
-                review_feedback: None,
-                base_head: None,
-                batch_id: None,
-                batch_index: None,
-                force: false,
-            })
-            .unwrap();
+        let tools = AgentTools::new_with_options(&wt, &allowlist, true, vec![allowlist.clone()])
+            .unwrap()
+            .with_isolation("iso-branch".into(), None);
+        assert!(tools.is_unrestricted());
+        assert!(tools.confines_writes_to_root());
 
-        let resp = tools.get_pending_task(GetPendingTaskArgs {
-            task_id: Some(task.task_id),
-        });
-        let val: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        let snap = val["ops_snapshot"].as_str().unwrap_or("");
-        assert!(snap.contains("[HOST] os="), "{resp}");
-        assert!(val.get("repo_map").is_none(), "{resp}");
+        let cancel = CancellationToken::new();
+        let edit_out = tools
+            .safe_patch(
+                crate::tools::SafePatchArgs {
+                    edits: vec![crate::tools::PatchEdit {
+                        path: external_existing.to_string_lossy().into_owned(),
+                        old_str: "untouched".into(),
+                        new_str: "pwned".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                cancel.clone(),
+            )
+            .await;
+        assert!(
+            edit_out.contains("isolated workspace confines writes to the task worktree root"),
+            "{edit_out}"
+        );
+        assert_eq!(fs::read_to_string(&external_existing).unwrap(), "untouched");
+
+        let create_out = tools
+            .safe_patch(
+                crate::tools::SafePatchArgs {
+                    edits: vec![crate::tools::PatchEdit {
+                        path: external_new.to_string_lossy().into_owned(),
+                        old_str: String::new(),
+                        new_str: "pwned".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: true,
+                    }],
+                    verify: None,
+                },
+                cancel,
+            )
+            .await;
+        assert!(
+            create_out.contains("isolated workspace confines writes to the task worktree root"),
+            "{create_out}"
+        );
+        assert!(!external_new.exists());
     }
 }

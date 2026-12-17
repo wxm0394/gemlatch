@@ -140,7 +140,8 @@ pub async fn run_with_capture(
     // Also kill descendants after normal completion, even if they closed their
     // inherited pipes and outlived their parent. Windows closes the job here;
     // Drop does the same if any earlier operation errors or the future is dropped.
-    tree.terminate()?;
+    // Cleanup is best effort so a kill failure cannot discard the child's result.
+    let _ = tree.terminate();
     let (timed_out, cancelled) = match completion {
         Completion::Finished(result) => {
             result?;
@@ -433,16 +434,17 @@ mod platform {
 
     impl TreeGuard {
         pub(super) fn terminate(&mut self) -> io::Result<()> {
-            if let Some(group) = self.process_group {
+            if let Some(group) = self.process_group.take() {
                 // SAFETY: a strictly positive child PID names its newly created
                 // group. A negative PID sends SIGKILL to the entire group.
                 if unsafe { libc::kill(-group, libc::SIGKILL) } == -1 {
                     let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
+                    // A group that has exited (ESRCH) or cannot be signaled
+                    // (EPERM, possible with Chrome helpers on macOS) is non-fatal.
+                    if !is_ignorable_kill_errno(error.raw_os_error()) {
                         return Err(error);
                     }
                 }
-                self.process_group = None;
             }
             Ok(())
         }
@@ -452,6 +454,10 @@ mod platform {
         fn drop(&mut self) {
             let _ = self.terminate();
         }
+    }
+
+    fn is_ignorable_kill_errno(errno: Option<i32>) -> bool {
+        matches!(errno, Some(libc::ESRCH | libc::EPERM))
     }
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, TreeGuard)> {
@@ -468,6 +474,35 @@ mod platform {
                 process_group: Some(process_group),
             },
         ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kill_errno_classification() {
+            assert!(is_ignorable_kill_errno(Some(libc::ESRCH)));
+            assert!(is_ignorable_kill_errno(Some(libc::EPERM)));
+            assert!(!is_ignorable_kill_errno(Some(libc::EINVAL)));
+            assert!(!is_ignorable_kill_errno(Some(libc::EIO)));
+            assert!(!is_ignorable_kill_errno(None));
+        }
+
+        #[tokio::test]
+        async fn terminate_clears_process_group() {
+            let mut command = Command::new("sleep");
+            command.arg("30").kill_on_drop(true);
+            let (mut child, mut tree) = spawn(&mut command).unwrap();
+            assert!(tree.process_group.is_some());
+
+            tree.terminate().unwrap();
+            assert_eq!(tree.process_group, None);
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("process group did not terminate")
+                .unwrap();
+        }
     }
 }
 

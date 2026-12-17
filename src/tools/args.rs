@@ -117,14 +117,17 @@ pub struct RollbackLastArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetPendingTaskArgs {
-    /// Optional task_id; omit to retrieve the active pending task.
+    /// Optional task ID; for example `task_id="task_20261215_000001_aabbcc"`. Omit to retrieve the active pending task.
     pub task_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReportTaskDoneArgs {
+    /// Delegated task ID, for example `task_id="task_20261215_000001_aabbcc"`.
     pub task_id: String,
+    /// One-based acceptance attempt. Repeat the same number to retrieve its result. Defaults to 1.
+    pub acceptance_attempt: Option<u32>,
     /// "completed" | "failed" | "needs_input"
     pub status: ReportStatus,
     /// Concise summary of results (truncated safely at 8 KiB).
@@ -139,4 +142,49 @@ pub struct ReportTaskDoneArgs {
     pub questions: Vec<String>,
     #[serde(default)]
     pub risk_points: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchSubmitArgs {
+    /// Inline batch manifest object. Supply task prompts directly; task_file and
+    /// non-@ attachments are rejected by this MCP submission path.
+    pub manifest: serde_json::Value,
+    /// Override manifest.max_parallel (1..=8).
+    pub max_parallel: Option<usize>,
+    /// Override the manifest base_ref used to pin isolated task worktrees.
+    pub base_ref: Option<String>,
+    /// Stop launching independent work after a non-blocking task failure.
+    pub stop_on_error: Option<bool>,
+    /// Local Chrome DevTools Protocol port for the background scheduler (default 9222).
+    pub cdp_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchStatusArgs {
+    /// Batch ID returned by batch_submit.
+    pub batch_id: String,
+    /// Include bounded summaries and artifact paths for finished tasks (default true).
+    pub include_results: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchWaitArgs {
+    /// Batch ID returned by batch_submit.
+    pub batch_id: String,
+    /// Omit on the first call. Pass the returned token on later calls to wait for the next state change.
+    pub after_token: Option<String>,
+    /// Maximum long-poll duration, capped at 14000 ms so result collection stays below the MCP tool deadline.
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchCancelArgs {
+    /// Batch ID to cancel.
+    pub batch_id: String,
+    /// Also cancel in-flight MCP tool executions belonging to the batch.
+    pub abort_inflight: Option<bool>,
 }

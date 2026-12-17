@@ -161,6 +161,13 @@ fn compare(sources: Vec<(PathBuf, String, String)>, deadline: Instant) -> Result
         }
         let before = symbols::extract(&path, &old);
         let after = symbols::extract(&path, &new);
+        let (Some(before), Some(after)) = (before, after) else {
+            summary.push_str(&format!(
+                "{} [symbol summary unavailable: Rust parse error]\n",
+                path.display()
+            ));
+            continue;
+        };
         for line in symbols::changes(before, after) {
             if summary.len() + line.len() > 128 * 1024 {
                 return Err(());

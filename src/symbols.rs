@@ -58,18 +58,18 @@ pub(crate) fn supported(path: &Path) -> bool {
     )
 }
 
-pub(crate) fn extract(path: &Path, source: &str) -> Vec<Symbol> {
+pub(crate) fn extract(path: &Path, source: &str) -> Option<Vec<Symbol>> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("rs") => syn::parse_file(source)
             .map(|ast| rust_symbols(&ast.items))
-            .unwrap_or_default(),
-        Some("ts" | "tsx") => crate::typescript::symbols(source),
-        Some("py") => crate::symbols_multi::python_symbols(source),
-        Some("go") => crate::symbols_multi::go_symbols(source),
+            .ok(),
+        Some("ts" | "tsx") => Some(crate::typescript::symbols(source)),
+        Some("py") => Some(crate::symbols_multi::python_symbols(source)),
+        Some("go") => Some(crate::symbols_multi::go_symbols(source)),
         Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => {
-            crate::symbols_multi::cpp_symbols(source)
+            Some(crate::symbols_multi::cpp_symbols(source))
         }
-        _ => Vec::new(),
+        _ => Some(Vec::new()),
     }
 }
 

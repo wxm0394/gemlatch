@@ -2,167 +2,134 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Bind tag to Cargo version, changelog and release notes
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version']
+          tag = os.environ['GITHUB_REF_NAME']
+          assert tag == f'v{version}', 'tag and Cargo version differ'
+          assert version in pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8'), 'version missing from changelog'
+          notes = pathlib.Path('.github') / f'RELEASE_NOTES_{tag}.md'
+          assert notes.is_file(), f'release notes missing: {notes}'
+          lines = notes.read_text(encoding='utf-8').splitlines()
+          assert lines and lines[0].strip() == f'# GemLatch {tag}', 'release notes heading and tag differ'
+          PY
+
   build:
-    name: build (${{ matrix.os }})
+    name: verified archive (${{ matrix.platform }})
+    needs: [quality, version]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            artifact: gemlatch-windows-x86_64.exe
+            platform: windows-x86_64
             binary: target/release/gemlatch.exe
           - os: ubuntu-latest
-            artifact: gemlatch-linux-x86_64
+            platform: linux-x86_64
             binary: target/x86_64-unknown-linux-musl/release/gemlatch
             target: x86_64-unknown-linux-musl
           - os: macos-latest
-            artifact: gemlatch-macos-aarch64
+            platform: macos-aarch64
             binary: target/aarch64-apple-darwin/release/gemlatch
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install musl toolchain (Linux only)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Install target toolchain
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-
-      - name: Install the Apple Silicon target (macOS only)
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: rustup target add aarch64-apple-darwin
-
-      - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
+          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+          fi
+          if [ -n "$TARGET" ]; then rustup target add "$TARGET"; fi
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Build release binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          if [ -n "${{ matrix.target }}" ]; then
-            cargo build --release --locked --target "${{ matrix.target }}"
+          if [ -n "$TARGET" ]; then
+            cargo build --release --locked --target "$TARGET"
           else
             cargo build --release --locked
           fi
-
-      - name: Verify the Linux binary is statically linked
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+      - name: Verify Linux static linkage
+        if: matrix.platform == 'linux-x86_64'
+        env:
+          BINARY: ${{ matrix.binary }}
         run: |
-          file "${{ matrix.binary }}"
-          if ldd "${{ matrix.binary }}" 2>&1 | grep -q "=>"; then
-            echo "::error::binary is dynamically linked"
+          file "$BINARY"
+          if ldd "$BINARY" 2>&1 | grep -q '=>'; then
+            echo '::error::Linux binary is dynamically linked'
             exit 1
           fi
-          echo "statically linked"
-
-      - name: Rename binary for release
+      - name: Package, extract and smoke the final native archive
+        env:
+          BINARY: ${{ matrix.binary }}
+          PLATFORM: ${{ matrix.platform }}
         shell: bash
-        run: cp "${{ matrix.binary }}" "${{ matrix.artifact }}"
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        run: python scripts/release_archive.py --platform "$PLATFORM" --binary "$BINARY" --tag "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          name: verified-${{ matrix.platform }}
+          path: dist/*
           if-no-files-found: error
 
   publish:
     name: publish GitHub Release
-    needs: build
+    needs: [quality, version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: verified-*
           path: dist
           merge-multiple: true
-
-      - name: Assemble per-platform archives
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          rm -rf build out
-          mkdir -p build out
-
-          # ---- Windows (unzip-and-run) ----
-          WIN_DIR="gemlatch-${TAG}-windows-x86_64"
-          mkdir -p "build/${WIN_DIR}/scripts" "build/${WIN_DIR}/examples" "build/${WIN_DIR}/docs"
-          cp dist/gemlatch-windows-x86_64.exe "build/${WIN_DIR}/gemlatch.exe"
-          cp scripts/start.bat "build/${WIN_DIR}/start.bat"
-          cp scripts/start-delegate.bat "build/${WIN_DIR}/start-delegate.bat"
-          cp allowlist.toml "build/${WIN_DIR}/allowlist.toml"
-          cp -r examples/. "build/${WIN_DIR}/examples/"
-          cp docs/*.md "build/${WIN_DIR}/docs/"
-          cp scripts/start.ps1 scripts/stop.ps1 scripts/rotate-key.ps1 scripts/verify-public.ps1 scripts/start-chrome.ps1 "build/${WIN_DIR}/scripts/"
-          cp README.md README.zh-CN.md LICENSE NOTICE "build/${WIN_DIR}/"
-          ( cd build && zip -r -X "../out/${WIN_DIR}.zip" "${WIN_DIR}" )
-
-          # ---- Linux (unpack-and-run) ----
-          LINUX_DIR="gemlatch-${TAG}-linux-x86_64"
-          mkdir -p "build/${LINUX_DIR}/examples" "build/${LINUX_DIR}/docs"
-          cp dist/gemlatch-linux-x86_64 "build/${LINUX_DIR}/gemlatch"
-          chmod +x "build/${LINUX_DIR}/gemlatch"
-          cp allowlist.toml "build/${LINUX_DIR}/allowlist.toml"
-          cp -r examples/. "build/${LINUX_DIR}/examples/"
-          chmod +x "build/${LINUX_DIR}/examples/dispatch-delegate.sh"
-          cp docs/*.md "build/${LINUX_DIR}/docs/"
-          cp README.md README.zh-CN.md LICENSE NOTICE "build/${LINUX_DIR}/"
-          ( cd build && tar -czf "../out/${LINUX_DIR}.tar.gz" "${LINUX_DIR}" )
-
-          # ---- macOS (unpack-and-run) ----
-          MAC_DIR="gemlatch-${TAG}-macos-aarch64"
-          mkdir -p "build/${MAC_DIR}/examples" "build/${MAC_DIR}/docs"
-          cp dist/gemlatch-macos-aarch64 "build/${MAC_DIR}/gemlatch"
-          chmod +x "build/${MAC_DIR}/gemlatch"
-          cp allowlist.toml "build/${MAC_DIR}/allowlist.toml"
-          cp -r examples/. "build/${MAC_DIR}/examples/"
-          chmod +x "build/${MAC_DIR}/examples/dispatch-delegate.sh"
-          cp docs/*.md "build/${MAC_DIR}/docs/"
-          cp README.md README.zh-CN.md LICENSE NOTICE "build/${MAC_DIR}/"
-          ( cd build && tar -czf "../out/${MAC_DIR}.tar.gz" "${MAC_DIR}" )
-
-          # ---- Checksums for the three archives ----
-          ( cd out && sha256sum *.zip *.tar.gz > SHA256SUMS.txt )
-
-          echo "===== Release contents ====="
-          ls -lR out
-          echo "===== SHA256SUMS.txt ====="
-          cat out/SHA256SUMS.txt
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+      - name: Verify exact archives and generate checksums
+        run: python3 scripts/verify_release_receipts.py dist "$GITHUB_SHA" "$GITHUB_REF_NAME"
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
           subject-path: |
-            out/*.zip
-            out/*.tar.gz
-            out/SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+            dist/*.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          body_path: .github/RELEASE_NOTES_${{ github.ref_name }}.md
           files: |
-            out/*.zip
-            out/*.tar.gz
-            out/SHA256SUMS.txt
+            dist/*.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
           fail_on_unmatched_files: true

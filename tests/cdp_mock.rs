@@ -402,3 +402,39 @@ async fn mouse_click_retries_only_transient_mouse_moved_timeout() {
         vec!["mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"]
     );
 }
+
+#[tokio::test]
+async fn cdp_pending_budget_releases_after_cancellation() {
+    let (url, server) = spawn_mock_cdp().await;
+    let client = Arc::new(
+        CdpClient::connect(&url, Duration::from_secs(3))
+            .await
+            .unwrap(),
+    );
+    let mut calls = Vec::new();
+    for _ in 0..gemlatch::budgets::CDP_PENDING {
+        let client = client.clone();
+        calls.push(tokio::spawn(async move {
+            client
+                .call("Slow.method", json!({}), Duration::from_secs(10))
+                .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(matches!(
+        client
+            .call("overflow", json!({}), Duration::from_secs(1))
+            .await,
+        Err(CdpError::ResourceLimit { .. })
+    ));
+    for call in calls {
+        call.abort();
+        let _ = call.await;
+    }
+    let error = client
+        .call("Slow.method", json!({}), Duration::from_millis(20))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CdpError::Timeout { .. }));
+    server.abort();
+}

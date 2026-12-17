@@ -28,6 +28,11 @@ pub enum CdpError {
     Timeout { method: String, timeout_ms: u64 },
     #[error("CDP protocol error: {0}")]
     Protocol(String),
+    #[error("resource_limit: CDP {resource} exceeds {limit}")]
+    ResourceLimit {
+        resource: &'static str,
+        limit: usize,
+    },
     #[error("CDP JS exception: {0}")]
     JsException(String),
 }
@@ -147,6 +152,11 @@ pub fn validate_loopback_ws(ws_url: &str) -> Result<(), CdpError> {
     }
 }
 
+// Bound aggregate queued payloads to 64 MiB and broadcast wire data to 8 MiB.
+const OUTBOUND_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const EVENT_MESSAGE_BYTES: usize = 1024 * 1024;
+const EVENT_CAPACITY: usize = 8;
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>>>;
 
 struct PendingRequest<'a> {
@@ -171,7 +181,7 @@ pub struct CdpEvent {
 pub struct CdpClient {
     ws_url: String,
     next_id: AtomicU64,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<(u64, String)>,
     pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
     closed: CancellationToken,
@@ -182,25 +192,38 @@ pub struct CdpClient {
 impl CdpClient {
     pub async fn connect(ws_url: &str, connect_timeout: Duration) -> Result<Self, CdpError> {
         validate_loopback_ws(ws_url)?;
-        let (ws_stream, _) =
-            tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .map_err(|_| CdpError::Timeout {
-                    method: "connect".into(),
-                    timeout_ms: connect_timeout.as_millis() as u64,
-                })??;
+        let (ws_stream, _) = tokio::time::timeout(
+            connect_timeout,
+            tokio_tungstenite::connect_async_with_config(
+                ws_url,
+                Some(
+                    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                        .max_message_size(Some(crate::budgets::CDP_MESSAGE_BYTES))
+                        .max_frame_size(Some(crate::budgets::CDP_MESSAGE_BYTES)),
+                ),
+                false,
+            ),
+        )
+        .await
+        .map_err(|_| CdpError::Timeout {
+            method: "connect".into(),
+            timeout_ms: connect_timeout.as_millis() as u64,
+        })??;
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<(u64, String)>(crate::budgets::CDP_PENDING);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let (events_tx, _) = broadcast::channel::<CdpEvent>(64);
+        let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_CAPACITY);
         let closed = CancellationToken::new();
 
         let writer_pending = pending.clone();
         let writer_closed = closed.clone();
         let writer = tokio::spawn(async move {
             let write_requests = async {
-                while let Some(text) = rx.recv().await {
+                while let Some((id, text)) = rx.recv().await {
+                    if !writer_pending.lock().is_ok_and(|map| map.contains_key(&id)) {
+                        continue;
+                    }
                     if ws_sink.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
@@ -221,8 +244,17 @@ impl CdpClient {
         let reader = tokio::spawn(async move {
             let read_responses = async {
                 while let Some(item) = ws_source.next().await {
-                    let Ok(msg) = item else {
-                        break;
+                    let msg = match item {
+                        Ok(message) => message,
+                        Err(tokio_tungstenite::tungstenite::Error::Capacity(_)) => {
+                            fail_pending_limit(
+                                &reader_pending,
+                                "incoming message bytes",
+                                crate::budgets::CDP_MESSAGE_BYTES,
+                            );
+                            break;
+                        }
+                        Err(_) => break,
                     };
                     let text = match msg {
                         Message::Text(t) => t.to_string(),
@@ -233,6 +265,14 @@ impl CdpClient {
                         continue;
                     };
                     let Some(id) = val.get("id").and_then(Value::as_u64) else {
+                        if text.len() > EVENT_MESSAGE_BYTES {
+                            fail_pending_limit(
+                                &reader_pending,
+                                "event message bytes",
+                                EVENT_MESSAGE_BYTES,
+                            );
+                            break;
+                        }
                         if let Some(method) = val.get("method").and_then(Value::as_str) {
                             let _ = reader_events_tx.send(CdpEvent {
                                 method: method.to_owned(),
@@ -299,16 +339,36 @@ impl CdpClient {
             if self.closed.is_cancelled() {
                 return Err(CdpError::Closed);
             }
+            if map.len() >= crate::budgets::CDP_PENDING {
+                return Err(CdpError::ResourceLimit {
+                    resource: "concurrent requests",
+                    limit: crate::budgets::CDP_PENDING,
+                });
+            }
             map.insert(id, resp_tx);
         }
         let _request = PendingRequest {
             id,
             pending: &self.pending,
         };
-        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        if self.tx.send(payload).is_err() {
-            return Err(CdpError::Closed);
-        }
+        let payload = crate::budgets::encode_json(
+            &json!({ "id": id, "method": method, "params": params }),
+            OUTBOUND_MESSAGE_BYTES,
+        )
+        .map_err(|_| CdpError::ResourceLimit {
+            resource: "outgoing message bytes",
+            limit: OUTBOUND_MESSAGE_BYTES,
+        })?;
+        let payload = String::from_utf8(payload).expect("JSON encoding always produces UTF-8");
+        self.tx
+            .try_send((id, payload))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => CdpError::ResourceLimit {
+                    resource: "send queue",
+                    limit: crate::budgets::CDP_PENDING,
+                },
+                mpsc::error::TrySendError::Closed(_) => CdpError::Closed,
+            })?;
         match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
@@ -623,5 +683,148 @@ fn fail_all_pending(pending: &PendingMap) {
         for (_, waiter) in map.drain() {
             let _ = waiter.send(Err(CdpError::Closed));
         }
+    }
+}
+
+fn fail_pending_limit(pending: &PendingMap, resource: &'static str, limit: usize) {
+    if let Ok(mut map) = pending.lock() {
+        for (_, waiter) in map.drain() {
+            let _ = waiter.send(Err(CdpError::ResourceLimit { resource, limit }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn oversized_outgoing_payload_releases_pending_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = websocket.next().await {
+                if let Message::Text(text) = message {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    websocket
+                        .send(Message::Text(
+                            json!({"id":value["id"],"result":{"ok":true}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let result = client
+            .call(
+                "oversized",
+                json!({"data":"x".repeat(OUTBOUND_MESSAGE_BYTES)}),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(CdpError::ResourceLimit {
+                resource: "outgoing message bytes",
+                ..
+            })
+        ));
+        assert!(client.pending.lock().unwrap().is_empty());
+        assert_eq!(
+            client
+                .call("valid", Value::Null, Duration::from_secs(3))
+                .await
+                .unwrap()["ok"],
+            true
+        );
+        drop(client);
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn incoming_websocket_and_event_limits_are_structured() {
+        for event in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let request = websocket.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                let body = if event {
+                    json!({"method":"Runtime.event","params":{"data":"x".repeat(EVENT_MESSAGE_BYTES)}})
+                } else {
+                    json!({"id":request["id"],"result":{"data":"x".repeat(crate::budgets::CDP_MESSAGE_BYTES)}})
+                };
+                let _ = websocket.send(Message::Text(body.to_string().into())).await;
+            });
+            let client = CdpClient::connect(&format!("ws://{address}"), Duration::from_secs(3))
+                .await
+                .unwrap();
+            let result = client
+                .call("trigger", Value::Null, Duration::from_secs(5))
+                .await;
+            assert!(
+                matches!(result, Err(CdpError::ResourceLimit { .. })),
+                "{result:?}"
+            );
+            assert!(client.pending.lock().unwrap().is_empty());
+            drop(client);
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_capacity_and_cancelled_calls_are_bounded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while websocket.next().await.is_some() {}
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let mut receivers = Vec::new();
+        for id in 100..100 + crate::budgets::CDP_PENDING as u64 {
+            let (tx, rx) = oneshot::channel();
+            client.pending.lock().unwrap().insert(id, tx);
+            receivers.push(rx);
+        }
+        assert!(matches!(
+            client
+                .call("full", Value::Null, Duration::from_secs(1))
+                .await,
+            Err(CdpError::ResourceLimit {
+                resource: "concurrent requests",
+                ..
+            })
+        ));
+        client.pending.lock().unwrap().clear();
+        assert!(matches!(
+            client
+                .call("timeout", Value::Null, Duration::from_millis(20))
+                .await,
+            Err(CdpError::Timeout { .. })
+        ));
+        assert!(client.pending.lock().unwrap().is_empty());
+        let cancelled = client.call("cancelled", Value::Null, Duration::from_secs(10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), cancelled)
+                .await
+                .is_err()
+        );
+        assert!(client.pending.lock().unwrap().is_empty());
+        drop(client);
+        peer.abort();
     }
 }

@@ -1,0 +1,59 @@
+{
+  "source": "Gemini Web DOM observed on 2026-12-12 in a fresh /devmode tab after readyState=complete; labels and UI text only",
+  "input": {
+    "tag": "DIV",
+    "role": "textbox",
+    "ancestors": ["div", "rich-textarea", "div", "div", "div", "div", "div", "fieldset", "div", "input-area-v2", "div", "input-container"]
+  },
+  "controls": [
+    {
+      "tag": "BUTTON",
+      "text": "Chat",
+      "ariaPressed": "true",
+      "class": "mat-ripple gem-segmented-button-action ng-star-inserted",
+      "parentTag": "GEM-SEGMENTED-BUTTON",
+      "parentClass": "gem-segmented-button gem-segmented-button-selected gem-segmented-button-size-small",
+      "disabled": false
+    },
+    {
+      "tag": "BUTTON",
+      "text": "Task",
+      "ariaPressed": "false",
+      "class": "mat-ripple gem-segmented-button-action ng-star-inserted",
+      "parentTag": "GEM-SEGMENTED-BUTTON",
+      "parentClass": "gem-segmented-button gem-segmented-button-size-small",
+      "disabled": false
+    }
+  ],
+  "ancestorsFromControl": ["gem-segmented-button", "div", "gem-segmented-button-row", "chat-spark-toggle", "div", "input-container"],
+  "radioControls": [
+    {
+      "tag": "DIV",
+      "role": "radio",
+      "text": "Chat",
+      "ariaChecked": "false"
+    },
+    {
+      "tag": "DIV",
+      "role": "radio",
+      "text": "Task",
+      "ariaChecked": "true"
+    }
+  ],
+  "iconBadgeLabels": [
+    { "text": "spark\nTask", "expected": "task" },
+    { "text": "auto_awesome\nTask\nBeta", "expected": "task" },
+    { "text": "Task\nNew", "expected": "task" },
+    { "text": "Task Beta", "expected": "task" },
+    { "text": "chat_bubble\nChat", "expected": "chat" },
+    { "text": "New chat", "expected": null },
+    { "text": "Temporary chat", "expected": null },
+    { "text": "Turn on temporary chat", "expected": null },
+    { "text": "Chat about Rust", "expected": null },
+    { "text": "Delete\nChat", "expected": null }
+  ],
+  "headerPair": [
+    { "tag": "BUTTON", "text": "Chat", "ariaPressed": "false", "class": "mode-tab" },
+    { "tag": "BUTTON", "text": "Task\nBeta", "ariaPressed": "true", "class": "mode-tab mdc-tab--active" }
+  ]
+}

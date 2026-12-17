@@ -10,6 +10,7 @@ use crate::sandbox::strip_verbatim_prefix;
 
 const CLAUDE_START: &str = "<!-- GEMLATCH_DELEGATION_RULE:START -->";
 const CLAUDE_END: &str = "<!-- GEMLATCH_DELEGATION_RULE:END -->";
+const SKILL_DIR_NAME: &str = "gemlatch-delegation";
 const DISPATCH_SCRIPT: &str = if cfg!(windows) {
     "dispatch-delegate.ps1"
 } else {
@@ -35,12 +36,22 @@ pub enum RuleScope {
     Project,
 }
 
+/// `always_on` installs a rule that every conversation loads. `skill` installs an on-demand
+/// `SKILL.md` that the agent only loads when the user explicitly asks for GemLatch delegation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum RuleMode {
+    #[default]
+    AlwaysOn,
+    Skill,
+}
+
 #[derive(Debug)]
 pub struct InstallRuleOptions {
     pub agent: RuleAgent,
     pub mention: String,
     pub lang: RuleLanguage,
     pub scope: Option<RuleScope>,
+    pub mode: RuleMode,
     pub project_dir: Option<PathBuf>,
     pub dispatch_script: Option<PathBuf>,
     pub ui_mode: Option<String>,
@@ -104,6 +115,52 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
         RuleAgent::Cursor => RuleScope::Project,
         RuleAgent::Antigravity | RuleAgent::Claude => RuleScope::Global,
     });
+    if opts.mode == RuleMode::Skill {
+        return Ok(match scope {
+            RuleScope::Global => match opts.agent {
+                RuleAgent::Antigravity => home_dir()?
+                    .join(".gemini")
+                    .join("config")
+                    .join("skills")
+                    .join(SKILL_DIR_NAME)
+                    .join("SKILL.md"),
+                RuleAgent::Claude => home_dir()?
+                    .join(".claude")
+                    .join("skills")
+                    .join(SKILL_DIR_NAME)
+                    .join("SKILL.md"),
+                // The shared Agent Skills directory also feeds generic agents.
+                RuleAgent::Cursor => home_dir()?
+                    .join(".agents")
+                    .join("skills")
+                    .join(SKILL_DIR_NAME)
+                    .join("SKILL.md"),
+            },
+            RuleScope::Project => {
+                let base = match &opts.project_dir {
+                    Some(path) => absolute(path)?,
+                    None => env::current_dir()?,
+                };
+                match opts.agent {
+                    RuleAgent::Antigravity => base
+                        .join(".agents")
+                        .join("skills")
+                        .join(SKILL_DIR_NAME)
+                        .join("SKILL.md"),
+                    RuleAgent::Claude => base
+                        .join(".claude")
+                        .join("skills")
+                        .join(SKILL_DIR_NAME)
+                        .join("SKILL.md"),
+                    RuleAgent::Cursor => base
+                        .join(".cursor")
+                        .join("skills")
+                        .join(SKILL_DIR_NAME)
+                        .join("SKILL.md"),
+                }
+            }
+        });
+    }
     Ok(match scope {
         RuleScope::Global => match opts.agent {
             RuleAgent::Antigravity => home_dir()?
@@ -499,6 +556,25 @@ Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAP
 "#
         ),
     };
+    if opts.mode == RuleMode::Skill {
+        let (name, trigger) = match opts.lang {
+            RuleLanguage::Zh => (
+                "gemlatch-delegation",
+                "仅当用户明确要求使用 GemLatch 或委派给 Gemini Web 时（例如“用 gemlatch”“委派给 gemini”“让 Gemini 处理”），才加载并执行本技能；平时不要自动触发，也不要在网关未启动时主动尝试委派。",
+            ),
+            RuleLanguage::En => (
+                "gemlatch-delegation",
+                "Use only when the user explicitly asks for GemLatch or delegation to Gemini Web (for example \"use gemlatch\", \"delegate to gemini\", or \"let Gemini handle this\"). Do not trigger automatically during normal work, and do not attempt delegation when the gateway is not running.",
+            ),
+        };
+        let heading = match opts.lang {
+            RuleLanguage::Zh => "# GemLatch 委派技能",
+            RuleLanguage::En => "# GemLatch delegation skill",
+        };
+        return Ok(format!(
+            "---\nname: {name}\ndescription: \"{trigger}\"\n---\n{heading}\n\n{body}"
+        ));
+    }
     Ok(match opts.agent {
         RuleAgent::Antigravity => {
             format!("---\ntrigger: always_on\ndescription: \"{description}\"\n---\n{body}")
@@ -521,6 +597,7 @@ mod tests {
             mention: "gemlatch".into(),
             lang: RuleLanguage::Zh,
             scope: None,
+            mode: RuleMode::AlwaysOn,
             project_dir: Some(dir.into()),
             dispatch_script: Some(dir.join("path with spaces").join(DISPATCH_SCRIPT)),
             ui_mode: None,
@@ -710,6 +787,63 @@ mod tests {
         let override_path = dir.path().join("override.mdc");
         opts.output = Some(override_path.clone());
         assert_eq!(resolve_target(&opts).unwrap(), override_path);
+    }
+
+    #[test]
+    fn skill_mode_writes_skill_md_with_on_demand_frontmatter() {
+        let dir = tempdir().unwrap();
+        let home = home_dir().unwrap();
+        for (agent, expected) in [
+            (
+                RuleAgent::Antigravity,
+                home.join(".gemini")
+                    .join("config")
+                    .join("skills")
+                    .join("gemlatch-delegation")
+                    .join("SKILL.md"),
+            ),
+            (
+                RuleAgent::Claude,
+                home.join(".claude")
+                    .join("skills")
+                    .join("gemlatch-delegation")
+                    .join("SKILL.md"),
+            ),
+            (
+                RuleAgent::Cursor,
+                dir.path()
+                    .join(".cursor")
+                    .join("skills")
+                    .join("gemlatch-delegation")
+                    .join("SKILL.md"),
+            ),
+        ] {
+            let mut opts = options(agent, dir.path());
+            opts.mode = RuleMode::Skill;
+            assert_eq!(
+                resolve_target(&opts).unwrap().as_os_str(),
+                expected.as_os_str()
+            );
+        }
+        let mut opts = options(RuleAgent::Claude, dir.path());
+        opts.mode = RuleMode::Skill;
+        opts.scope = Some(RuleScope::Project);
+        assert_eq!(
+            resolve_target(&opts).unwrap(),
+            dir.path()
+                .join(".claude")
+                .join("skills")
+                .join("gemlatch-delegation")
+                .join("SKILL.md")
+        );
+        let rule = render_rule(&opts, &dir.path().join("dispatch-delegate.ps1")).unwrap();
+        assert!(rule.starts_with("---\nname: gemlatch-delegation\ndescription: \""));
+        assert!(rule.contains("不要自动触发"));
+        assert!(!rule.contains("trigger: always_on"));
+        assert!(!rule.contains("alwaysApply: true"));
+        opts.lang = RuleLanguage::En;
+        let rule = render_rule(&opts, &dir.path().join("dispatch-delegate.ps1")).unwrap();
+        assert!(rule.contains("Do not trigger automatically"));
     }
 
     #[test]

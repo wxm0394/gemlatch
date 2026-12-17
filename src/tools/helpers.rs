@@ -106,6 +106,11 @@ impl AgentTools {
         let unrestricted = self.sandbox.is_unrestricted();
         reject_reserved_with_mode(Path::new(input), unrestricted)?;
         let resolved = self.sandbox.resolve_existing(input)?;
+        if self.confine_writes_to_root && !resolved.starts_with(self.sandbox.root()) {
+            return Err(problem(
+                "isolated workspace confines writes to the task worktree root",
+            ));
+        }
         if let Ok(rel) = resolved.strip_prefix(self.sandbox.root()) {
             reject_reserved_with_mode(rel, unrestricted)?;
         } else {
@@ -118,6 +123,11 @@ impl AgentTools {
         let unrestricted = self.sandbox.is_unrestricted();
         reject_reserved_with_mode(Path::new(input), unrestricted)?;
         let resolved = self.sandbox.resolve_for_write(input)?;
+        if self.confine_writes_to_root && !resolved.starts_with(self.sandbox.root()) {
+            return Err(problem(
+                "isolated workspace confines writes to the task worktree root",
+            ));
+        }
         if let Ok(rel) = resolved.strip_prefix(self.sandbox.root()) {
             reject_reserved_with_mode(rel, unrestricted)?;
         } else {

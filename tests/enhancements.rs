@@ -398,6 +398,69 @@ fn configured_limits_apply_to_batch_and_search_in_both_directions() {
 }
 
 #[tokio::test]
+async fn git_diff_intersects_file_and_directory_scope_and_diagnoses_incomplete_rust() {
+    let (workspace, tools) = Workspace::new(None);
+    workspace.git(&["init", "-q"]);
+    fs::create_dir(workspace.root.join("src")).unwrap();
+    for file in ["a", "b"] {
+        fs::write(
+            workspace.root.join(format!("src/{file}.rs")),
+            format!("pub fn {file}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    workspace.git(&["add", "."]);
+    workspace.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    fs::write(
+        workspace.root.join("src/a.rs"),
+        "pub fn a() {}\npub fn third() {\n",
+    )
+    .unwrap();
+    fs::write(workspace.root.join("src/b.rs"), "pub fn renamed() {}\n").unwrap();
+    for (subpath, paths) in [("src", Some(vec!["src/a.rs".into()])), ("src/a.rs", None)] {
+        let output = tools
+            .git_diff(
+                GitDiffArgs {
+                    subpath: Some(subpath.into()),
+                    paths,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            output.contains("+pub fn third() {") && !output.contains("renamed"),
+            "{output}"
+        );
+        assert!(
+            output.contains("symbol summary unavailable") && !output.contains("! -"),
+            "{output}"
+        );
+    }
+    let empty = tools
+        .git_diff(
+            GitDiffArgs {
+                subpath: Some("src/a.rs".into()),
+                paths: Some(vec!["src/b.rs".into()]),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(empty.contains("no tracked changes"), "{empty}");
+}
+
+#[tokio::test]
 async fn git_diff_single_file_staged_base_deleted_paths_and_truncation() {
     let (workspace, tools) = Workspace::new(None);
     workspace.git(&["init", "-q"]);

@@ -1,10 +1,10 @@
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
-use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleScope};
+use gemlatch::delegate::TaskReasoning;
+use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleMode, RuleScope};
 use gemlatch::task_bus::{
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
 };
@@ -138,6 +138,10 @@ pub(super) struct InstallRuleArgs {
     /// Defaults to global for Antigravity and Claude Code, project for Cursor.
     #[arg(long, value_enum)]
     pub(super) scope: Option<RuleScope>,
+    /// `always_on` loads the rule in every conversation (default). `skill` installs an on-demand
+    /// SKILL.md that is only loaded when the user explicitly asks for GemLatch delegation.
+    #[arg(long, value_enum, default_value_t = RuleMode::AlwaysOn)]
+    pub(super) mode: RuleMode,
     /// Project directory for project scope (defaults to the working directory).
     #[arg(long)]
     pub(super) project_dir: Option<PathBuf>,
@@ -269,6 +273,9 @@ pub(super) struct DelegateArgs {
     /// Run the complete delegation in a background worker and return its ID.
     #[arg(long)]
     pub(super) detach: bool,
+    /// Allow concurrent single-task delegation alongside other concurrent tasks (requires --isolate for write tasks; incompatible with --force, --continue, and --tab-url).
+    #[arg(long, conflicts_with_all = ["force", "continue_chat", "tab_url"])]
+    pub(super) concurrent: bool,
     /// Repeatable allowed workspace-relative safe_patch glob for this task.
     #[arg(long = "allow-write")]
     pub(super) allowed_write_globs: Vec<String>,
@@ -293,18 +300,21 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
+    /// Reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
+    pub(super) task_reasoning: Option<TaskReasoning>,
     /// Start a fresh Gemini Web chat (default).
     #[arg(long, conflicts_with = "continue_chat")]
     pub(super) new_chat: bool,
     /// Reuse the previous Gemini Web chat tab and skip @-mention.
     #[arg(long = "continue", conflicts_with = "new_chat")]
     pub(super) continue_chat: bool,
+    /// Attach to an already-open Gemini Web tab matching this gemini.google.com URL (implies --continue and skips @-mention).
+    #[arg(long = "tab-url", conflicts_with = "new_chat")]
+    pub(super) tab_url: Option<String>,
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
-    /// Seconds to wait in queue when another task holds the gateway (HTTP 409; 0 disables waiting; env GEMLATCH_WAIT_IF_BUSY_SEC; default 600).
-    #[arg(long)]
-    pub(super) wait_if_busy_sec: Option<u64>,
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
@@ -314,7 +324,7 @@ pub(super) struct DelegateArgs {
     /// Maximum seconds to wait for a manual Allow click when --wait-for-approval is enabled (default 180).
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
-    /// Cache read-only (recon/review) task results locally for N seconds (env GEMLATCH_CACHE_TTL_SEC; 0 disables).
+    /// Cache read-only (recon/review/ops) task results locally for N seconds (env GEMLATCH_CACHE_TTL_SEC; 0 disables).
     #[arg(long)]
     pub(super) cache_ttl_sec: Option<u64>,
     /// Bypass local read-only result cache for this run.
@@ -338,7 +348,7 @@ pub(super) struct DelegateArgs {
     /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
     #[arg(long)]
     pub(super) report_path: Option<PathBuf>,
-    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    /// UTF-8 bytes including the newline. Minimum 40, or 112 with --detach.
     #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
     pub(super) max_stdout_bytes: usize,
     /// Run a second independent read-only Gemini Web session to cross-review changes.
@@ -358,8 +368,23 @@ pub(super) struct DelegateArgs {
 #[derive(Args)]
 pub(super) struct DelegateBatchArgs {
     /// Path to JSON batch manifest file.
+    #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
+    pub(super) batch_file: Option<PathBuf>,
+    /// Resume an existing batch from its persisted gateway checkpoint.
+    #[arg(long, conflicts_with = "batch_file")]
+    pub(super) resume: Option<String>,
+    /// Maximum number of concurrent workers (1..=8, default 1).
     #[arg(long)]
-    pub(super) batch_file: PathBuf,
+    pub(super) max_parallel: Option<usize>,
+    /// Commit or reference from which to pin the shared base_head for isolated tasks.
+    #[arg(long)]
+    pub(super) base_ref: Option<String>,
+    /// Export isolated task changes as patches instead of committing them.
+    #[arg(long)]
+    pub(super) export_patch_only: bool,
+    /// Let isolated verification commands share the original Cargo target directory.
+    #[arg(long)]
+    pub(super) share_cargo_target: bool,
     /// Local gemlatch gateway port.
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,
@@ -375,10 +400,13 @@ pub(super) struct DelegateBatchArgs {
     /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
+    /// Default reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
+    pub(super) task_reasoning: Option<TaskReasoning>,
     /// Stop queue on general task failure (blocking errors always abort).
     #[arg(long)]
     pub(super) stop_on_error: bool,
-    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    /// UTF-8 bytes including the newline. Minimum 40.
     #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
     pub(super) max_stdout_bytes: usize,
     /// Optional path overriding full batch report JSON output.
@@ -390,15 +418,6 @@ pub(super) struct DelegateBatchArgs {
     /// Optional TOML file overriding built-in Gemini Web DOM selectors.
     #[arg(long)]
     pub(super) selectors: Option<PathBuf>,
-    /// Resume a previously interrupted batch from its saved checkpoint, skipping already completed items.
-    #[arg(long)]
-    pub(super) resume: bool,
-    /// Default read-only (recon/review) result cache TTL in seconds (env GEMLATCH_CACHE_TTL_SEC; 0 disables).
-    #[arg(long)]
-    pub(super) cache_ttl_sec: Option<u64>,
-    /// Bypass local read-only result cache for all items in this batch.
-    #[arg(long)]
-    pub(super) no_cache: bool,
 }
 
 #[derive(Subcommand)]
@@ -421,6 +440,23 @@ pub(super) enum TaskAction {
         #[arg(long, default_value_t = 3006)]
         port: u16,
         task_id: String,
+        #[arg(long)]
+        abort_inflight: bool,
+    },
+    /// Inspect status of a batch checkpoint (or list all batch checkpoints).
+    BatchStatus {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: Option<String>,
+        /// Show counts by status without prompts or individual task reports.
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.
+    BatchCancel {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
         #[arg(long)]
         abort_inflight: bool,
     },
@@ -466,9 +502,13 @@ pub(super) fn resolve_prompt(
     prompt: Option<String>,
 ) -> AppResult<String> {
     if let Some(path) = task_file {
-        return Ok(fs::read_to_string(path)?);
+        return Ok(String::from_utf8(gemlatch::budgets::read_file(
+            &path,
+            gemlatch::budgets::TASK_INPUT_BYTES,
+        )?)?);
     }
     if let Some(text) = prompt {
+        gemlatch::budgets::check_bytes(text.len(), gemlatch::budgets::TASK_INPUT_BYTES, "prompt")?;
         return Ok(text);
     }
     Err(io::Error::other("either --task-file or --prompt must be provided").into())

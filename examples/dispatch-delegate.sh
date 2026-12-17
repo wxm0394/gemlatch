@@ -6,6 +6,8 @@ TASK_FILE=""
 TASK_TEXT=""
 TARGET_DIR="$(pwd)"
 MODE="new"
+MODE_EXPLICIT=0
+TAB_URL=""
 TEMPLATE=""
 ACCEPTANCE=()
 ACCEPTANCE_NOTES=()
@@ -23,16 +25,23 @@ FAIL_ON_REVIEW_BLOCKER=0
 DELEGATE_ARGS=()
 DETACH=0
 BATCH_FILE=""
+RESUME=""
+MAX_PARALLEL=""
+BASE_REF=""
+EXPORT_PATCH_ONLY=0
+SHARE_CARGO_TARGET=0
 STOP_ON_ERROR=0
 MENTION="${GEMLATCH_MENTION:-gemlatch}"
 UI_MODE="${GEMLATCH_UI_MODE:-}"
-WEB_MODEL="${GEMLATCH_WEB_MODEL:-}"
+WEB_MODEL=""
+TASK_REASONING=""
 GEMLATCH_BIN="${GEMLATCH_BIN:-}"
 TIMEOUT_SEC=600
 APPROVAL_TIMEOUT_SEC=180
 PORT=3006
 CDP_PORT=9222
 FORCE=0
+CONCURRENT=0
 ALLOW_CROSS_ROOT=0
 AUTO_SWITCH_WORKSPACE=0
 CHECK_ONLY=0
@@ -42,7 +51,8 @@ while [[ $# -gt 0 ]]; do
     --task-file) TASK_FILE="$2"; shift 2 ;;
     --task-text) TASK_TEXT="$2"; shift 2 ;;
     --target-dir) TARGET_DIR="$2"; shift 2 ;;
-    --mode) MODE="$2"; shift 2 ;;
+    --mode) MODE="$2"; MODE_EXPLICIT=1; shift 2 ;;
+    --tab-url) TAB_URL="$2"; shift 2 ;;
     --template) TEMPLATE="$2"; shift 2 ;;
     --acceptance) ACCEPTANCE+=("$2"); shift 2 ;;
     --acceptance-note) ACCEPTANCE_NOTES+=("$2"); shift 2 ;;
@@ -57,14 +67,21 @@ while [[ $# -gt 0 ]]; do
     --review-model) REVIEW_MODEL="$2"; shift 2 ;;
     --review-timeout-sec) REVIEW_TIMEOUT_SEC="$2"; shift 2 ;;
     --fail-on-review-blocker) FAIL_ON_REVIEW_BLOCKER=1; shift ;;
-    --isolate|--export-patch-only|--share-cargo-target) DELEGATE_ARGS+=("$1"); shift ;;
-    --base-ref|--allow-write|--forbid-write) DELEGATE_ARGS+=("$1" "$2"); shift 2 ;;
+    --isolate) DELEGATE_ARGS+=("$1"); shift ;;
+    --export-patch-only) EXPORT_PATCH_ONLY=1; shift ;;
+    --share-cargo-target) SHARE_CARGO_TARGET=1; shift ;;
+    --base-ref) BASE_REF="$2"; shift 2 ;;
+    --allow-write|--forbid-write) DELEGATE_ARGS+=("$1" "$2"); shift 2 ;;
     --detach) DETACH=1; DELEGATE_ARGS+=("$1"); shift ;;
+    --concurrent) CONCURRENT=1; DELEGATE_ARGS+=("$1"); shift ;;
     --batch-file) BATCH_FILE="$2"; shift 2 ;;
+    --resume) RESUME="$2"; shift 2 ;;
+    --max-parallel) MAX_PARALLEL="$2"; shift 2 ;;
     --stop-on-error) STOP_ON_ERROR=1; shift ;;
     --mention) MENTION="$2"; shift 2 ;;
     --ui-mode) UI_MODE="$2"; shift 2 ;;
     --web-model) WEB_MODEL="$2"; shift 2 ;;
+    --task-reasoning) TASK_REASONING="$2"; shift 2 ;;
     --gemlatch-bin) GEMLATCH_BIN="$2"; shift 2 ;;
     --timeout-sec) TIMEOUT_SEC="$2"; shift 2 ;;
     --approval-timeout-sec) APPROVAL_TIMEOUT_SEC="$2"; shift 2 ;;
@@ -89,17 +106,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "$MAX_PARALLEL" ]]; then
+  if ! [[ "$MAX_PARALLEL" =~ ^[1-8]$ ]]; then
+    echo '{"ok":false,"exit_code":1,"error":"invalid_max_parallel","message":"--max-parallel must be an integer between 1 and 8"}'
+    exit 1
+  fi
+fi
+
 IS_BATCH=0
+if [[ -n "$BATCH_FILE" && -n "$RESUME" ]]; then
+  echo '{"ok":false,"exit_code":1,"error":"conflicting_batch_args","message":"Cannot specify both --batch-file and --resume"}'
+  exit 1
+fi
 if [[ -n "$BATCH_FILE" ]]; then
   IS_BATCH=1
   if [[ ! -f "$BATCH_FILE" ]]; then
     echo "{\"ok\":false,\"exit_code\":1,\"error\":\"batch_file_missing\",\"message\":\"Batch file not found: $BATCH_FILE\"}"
     exit 1
   fi
+elif [[ -n "$RESUME" ]]; then
+  IS_BATCH=1
 else
   if [[ -z "$TASK_FILE" ]]; then
     if [[ -z "$TASK_TEXT" ]]; then
-      echo '{"ok":false,"exit_code":1,"error":"missing_task_input","message":"Provide --task-file, --task-text, or --batch-file"}'
+      echo '{"ok":false,"exit_code":1,"error":"missing_task_input","message":"Provide --task-file, --task-text, --batch-file, or --resume"}'
       exit 1
     fi
     TEMP_TASK_FILE="$(mktemp "${TMPDIR:-/tmp}/gemlatch-task.XXXXXX.md")"
@@ -117,6 +147,24 @@ fi
 if [[ "$MODE" != "new" && "$MODE" != "continue" ]]; then
   echo "{\"ok\":false,\"exit_code\":1,\"error\":\"invalid_mode\",\"message\":\"--mode must be new or continue\"}"
   exit 1
+fi
+if [[ "$IS_BATCH" -eq 0 && -n "$TAB_URL" && "$MODE_EXPLICIT" -eq 1 && "$MODE" == "new" ]]; then
+  echo '{"ok":false,"exit_code":1,"error":"conflicting_tab_url_mode","message":"Cannot specify --mode new together with --tab-url; omit --mode or use --mode continue."}'
+  exit 1
+fi
+if [[ "$CONCURRENT" -eq 1 ]]; then
+  if [[ "$IS_BATCH" -eq 1 ]]; then
+    echo '{"ok":false,"exit_code":1,"error":"conflicting_concurrent_batch","message":"--concurrent is for single-task delegation; use --max-parallel with --batch-file."}'
+    exit 1
+  fi
+  if [[ "$FORCE" -eq 1 ]]; then
+    echo '{"ok":false,"exit_code":1,"error":"conflicting_concurrent_force","message":"Cannot combine --concurrent with --force."}'
+    exit 1
+  fi
+  if [[ "$MODE" == "continue" || -n "$TAB_URL" ]]; then
+    echo '{"ok":false,"exit_code":1,"error":"conflicting_concurrent_mode","message":"Cannot combine --concurrent with --mode continue or --tab-url."}'
+    exit 1
+  fi
 fi
 if [[ -n "$TEMPLATE" && "$TEMPLATE" != "recon" && "$TEMPLATE" != "build" && "$TEMPLATE" != "test" && "$TEMPLATE" != "review" ]]; then
   echo "{\"ok\":false,\"exit_code\":1,\"error\":\"invalid_template\",\"message\":\"--template must be recon, build, test, or review\"}"
@@ -240,19 +288,38 @@ PY
       exit 11
     fi
   fi
-  CMD=(
-    "$BIN_PATH" delegate-batch
-    --batch-file "$BATCH_FILE"
+  CMD=("$BIN_PATH" delegate-batch)
+  if [[ -n "$RESUME" ]]; then
+    CMD+=(--resume "$RESUME")
+  else
+    CMD+=(--batch-file "$BATCH_FILE")
+  fi
+  CMD+=(
     --port "$PORT"
     --cdp-port "$CDP_PORT"
     --max-stdout-bytes "$MAX_STDOUT_BYTES"
     --format json
   )
+  if [[ -n "$MAX_PARALLEL" ]]; then
+    CMD+=(--max-parallel "$MAX_PARALLEL")
+  fi
+  if [[ -n "$BASE_REF" ]]; then
+    CMD+=(--base-ref "$BASE_REF")
+  fi
+  if [[ "$EXPORT_PATCH_ONLY" -eq 1 ]]; then
+    CMD+=(--export-patch-only)
+  fi
+  if [[ "$SHARE_CARGO_TARGET" -eq 1 ]]; then
+    CMD+=(--share-cargo-target)
+  fi
   if [[ -n "$MENTION" ]]; then
     CMD+=(--mention "$MENTION")
   fi
   if [[ -n "$UI_MODE" ]]; then
     CMD+=(--ui-mode "$UI_MODE")
+  fi
+  if [[ -n "$TASK_REASONING" ]]; then
+    CMD+=(--task-reasoning "$TASK_REASONING")
   fi
   if [[ -n "$WEB_MODEL" ]]; then
     CMD+=(--web-model "$WEB_MODEL")
@@ -275,7 +342,9 @@ else
     --format json
   )
 
-  if [[ "$MODE" == "continue" ]]; then
+  if [[ -n "$TAB_URL" ]]; then
+    CMD+=(--continue --tab-url "$TAB_URL")
+  elif [[ "$MODE" == "continue" ]]; then
     CMD+=(--continue)
   else
     CMD+=(--new-chat)
@@ -341,8 +410,20 @@ PY
   if [[ -n "${DELEGATE_ARGS[0]:-}" ]]; then
     CMD+=("${DELEGATE_ARGS[@]}")
   fi
+  if [[ -n "$BASE_REF" ]]; then
+    CMD+=(--base-ref "$BASE_REF")
+  fi
+  if [[ "$EXPORT_PATCH_ONLY" -eq 1 ]]; then
+    CMD+=(--export-patch-only)
+  fi
+  if [[ "$SHARE_CARGO_TARGET" -eq 1 ]]; then
+    CMD+=(--share-cargo-target)
+  fi
   if [[ -n "$UI_MODE" ]]; then
     CMD+=(--ui-mode "$UI_MODE")
+  fi
+  if [[ -n "$TASK_REASONING" ]]; then
+    CMD+=(--task-reasoning "$TASK_REASONING")
   fi
   if [[ -n "$WEB_MODEL" ]]; then
     CMD+=(--web-model "$WEB_MODEL")
@@ -369,7 +450,7 @@ LAST_STDERR=""
 RC=0
 run_once || RC=$?
 
-if [[ "$IS_BATCH" -eq 0 && "$DETACH" -eq 0 && ( "$RC" -eq 1 || "$RC" -eq 12 ) && "$MODE" == "new" && "$LAST_STDERR" =~ input\ box\ did\ not\ become\ ready\ within\ [0-9]+s ]]; then
+if [[ "$IS_BATCH" -eq 0 && "$DETACH" -eq 0 && ( "$RC" -eq 1 || "$RC" -eq 12 ) && "$MODE" == "new" && -z "$TAB_URL" && "$LAST_STDERR" =~ input\ box\ did\ not\ become\ ready\ within\ [0-9]+s ]]; then
   sleep 2
   RC=0
   run_once || RC=$?

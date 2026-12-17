@@ -6,7 +6,7 @@ use crate::guard::truncate_utf8;
 use crate::task_bus::TaskTemplate;
 
 use super::DelegateOptions;
-use super::report::{DelegateReport, has_workspace_git_diff};
+use super::report::DelegateReport;
 use super::watchdog::execute_delegate_internal;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,9 +167,9 @@ pub fn parse_review_findings(text: &str) -> (Option<String>, usize, usize) {
 pub(super) async fn run_cross_review(
     primary_opts: &DelegateOptions,
     primary_report: &DelegateReport,
-    workspace_root: Option<&Path>,
+    _workspace_root: Option<&Path>,
 ) -> CrossReviewSummary {
-    let has_git_diff = workspace_root.is_some_and(has_workspace_git_diff);
+    let has_git_diff = !primary_report.git_diff_stat.trim().is_empty();
     if primary_report.changed_files.is_empty() && !has_git_diff {
         return CrossReviewSummary {
             status: "skipped_no_changes".into(),
@@ -235,10 +235,12 @@ pub(super) async fn run_cross_review(
         cdp_port: primary_opts.cdp_port,
         mention: primary_opts.mention.clone(),
         ui_mode: primary_opts.ui_mode.clone(),
+        model_source: Some("review".into()),
+        task_reasoning: None,
         web_model_candidates: review_models,
         continue_chat: false,
+        tab_url: None,
         force: false,
-        wait_if_busy_sec: 0,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
         wait_for_approval: primary_opts.wait_for_approval,
         approval_timeout_sec: primary_opts.approval_timeout_sec,
@@ -265,6 +267,12 @@ pub(super) async fn run_cross_review(
             .managed
             .as_ref()
             .map(|_| primary_report.task_id.clone()),
+        allow_concurrent: primary_opts.allow_concurrent,
+        require_task_id: primary_opts.require_task_id,
+        base_head: None,
+        launch_stagger_ms: 0,
+        cancel_token: primary_opts.cancel_token.clone(),
+        dispatch_paused: primary_opts.dispatch_paused.clone(),
     };
 
     match Box::pin(execute_delegate_internal(review_opts)).await {

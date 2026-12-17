@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::guard::truncate_utf8;
+use crate::metrics::TaskMetrics;
 use crate::redact::TextKind;
 use crate::sandbox::strip_verbatim_prefix;
-use crate::task_bus::{AcceptanceAttempt, TaskStatus, TaskTemplate};
+use crate::task_bus::{AcceptanceAttempt, TaskRecord, TaskStatus, TaskTemplate};
 
 use super::review::CrossReviewSummary;
 use super::session::{TaskEnvelope, WebSessionMeta};
@@ -63,6 +64,22 @@ pub struct FullDelegateReport {
     pub isolation: Option<crate::runtime_state::IsolationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_copy_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_copy_pending_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<String>,
+    #[serde(default)]
+    pub prompt_truncated_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_phase: Option<String>,
+    #[serde(default)]
+    pub metrics: TaskMetrics,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -107,6 +124,143 @@ pub struct DelegateReport {
     pub isolation: Option<crate::runtime_state::IsolationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_copy_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_copy_pending_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<String>,
+    #[serde(default)]
+    pub prompt_truncated_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_phase: Option<String>,
+    #[serde(default)]
+    pub metrics: TaskMetrics,
+}
+
+impl DelegateReport {
+    pub fn from_task(task: &TaskRecord) -> Self {
+        let mut report = Self {
+            task_id: task.task_id.clone(),
+            status: task.status,
+            ..Default::default()
+        };
+        report.reconcile_task(task);
+        report
+    }
+
+    pub fn reconcile_task(&mut self, task: &TaskRecord) {
+        let changed = self.status != task.status;
+        if changed {
+            if !self.summary.is_empty() {
+                self.worker_error = Some(format!(
+                    "worker reported {:?}: {}",
+                    self.status, self.summary
+                ));
+            }
+            self.summary = format!("Task ended with status {:?}.", task.status);
+            self.action_required = None;
+            self.retry_after_sec = None;
+        }
+        self.status = task.status;
+        let review_rejected = task.status == TaskStatus::Completed
+            && self.review.is_some()
+            && matches!(
+                self.exit_code,
+                super::EXIT_REVIEW_REJECTED | super::EXIT_NEEDS_HUMAN
+            );
+        let worker_failed =
+            task.status == TaskStatus::Failed && matches!(self.exit_code, 1 | 10..=13);
+        if !review_rejected && !worker_failed {
+            self.exit_code = exit_code_for_status(task.status);
+        }
+        self.exit_reason = exit_reason_for_code(self.exit_code).into();
+        self.partial_output |= has_partial_output(task.status);
+        self.prompt_truncated_bytes = task.prompt_truncated_bytes;
+        self.acceptance_attempts = task.acceptance_attempts;
+        self.metrics.mcp_tool_calls = self.mcp_tool_calls;
+        self.metrics.acceptance_ms = task.acceptance_history.iter().fold(0u64, |sum, attempt| {
+            sum.saturating_add(attempt.total_duration_ms)
+        });
+        self.acceptance_summary = format_acceptance_summary(&task.acceptance_history);
+        if let Some(saved) = &task.report {
+            if changed || self.summary.is_empty() {
+                self.summary.clone_from(&saved.summary);
+            }
+            if changed || self.changed_files.is_empty() {
+                self.changed_files.clone_from(&saved.changed_files);
+            }
+            for (dest, source) in [
+                (&mut self.risk_points, &saved.risk_points),
+                (&mut self.blockers, &saved.blockers),
+                (&mut self.questions, &saved.questions),
+            ] {
+                if changed || dest.is_empty() {
+                    dest.clone_from(source);
+                }
+            }
+            self.acceptance_passed = saved.acceptance_passed.or(self.acceptance_passed);
+        }
+        self.acceptance_passed = self
+            .acceptance_passed
+            .or_else(|| task.acceptance_history.last().map(|a| a.passed));
+    }
+
+    pub(crate) fn bounded_for_storage(mut self) -> io::Result<Self> {
+        const LIMIT: usize = crate::budgets::COMPACT_REPORT_BYTES;
+        if crate::budgets::encode_json(&self, LIMIT).is_ok() {
+            return Ok(self);
+        }
+        self.partial_output = true;
+        self.git_diff_stat = truncate_utf8(&self.git_diff_stat, 32 * 1024, "...[see full report]");
+        if let Some(isolation) = &mut self.isolation {
+            isolation.diff_stat =
+                truncate_utf8(&isolation.diff_stat, 32 * 1024, "...[see full report]");
+        }
+        if crate::budgets::encode_json(&self, LIMIT).is_ok() {
+            return Ok(self);
+        }
+        self.summary = truncate_utf8(&self.summary, 8192, "...[see full report]");
+        for field in [
+            &mut self.worker_error,
+            &mut self.report_copy_error,
+            &mut self.web_reply_excerpt,
+            &mut self.action_required,
+            &mut self.chat_url,
+            &mut self.ui_mode,
+            &mut self.web_model,
+            &mut self.model_source,
+            &mut self.target_id,
+            &mut self.send_phase,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *field = truncate_utf8(field, 2048, "...");
+        }
+        for values in [
+            &mut self.changed_files,
+            &mut self.questions,
+            &mut self.risk_points,
+            &mut self.blockers,
+            &mut self.acceptance_summary,
+            &mut self.requested_models,
+        ] {
+            values.truncate(16);
+            for value in values {
+                *value = truncate_utf8(value, 512, "...");
+            }
+        }
+        if crate::budgets::encode_json(&self, LIMIT).is_err() {
+            self.review = None;
+        }
+        crate::budgets::encode_json(&self, LIMIT)?;
+        Ok(self)
+    }
 }
 
 pub(super) struct ReportContext<'a> {
@@ -140,16 +294,13 @@ pub(super) struct ReportPersistence {
     pub(super) saved_to_requested_path: bool,
 }
 
-pub(super) fn build_final_report(
+pub(super) async fn build_final_report(
     ctx: &ReportContext<'_>,
     status: TaskStatus,
     web_reply_excerpt: Option<String>,
     action_required: Option<String>,
 ) -> DelegateReport {
-    let git_stat = ctx
-        .workspace_root
-        .map(compute_git_diff_stat)
-        .unwrap_or_default();
+    let git_stat = ctx.git_stat().await;
     let rep = ctx.envelope.and_then(|e| e.task.report.as_ref());
     let raw_summary_empty = rep.is_none_or(|r| r.summary.trim().is_empty());
     let summary = rep.map(|r| r.summary.clone()).unwrap_or_else(|| match status {
@@ -178,15 +329,12 @@ pub(super) fn build_final_report(
     .report
 }
 
-pub(super) fn build_human_report(
+pub(super) async fn build_human_report(
     ctx: &ReportContext<'_>,
     reason: &str,
     reply: String,
 ) -> DelegateReport {
-    let git_stat = ctx
-        .workspace_root
-        .map(compute_git_diff_stat)
-        .unwrap_or_default();
+    let git_stat = ctx.git_stat().await;
     assemble_and_persist_reports(
         ctx,
         TaskStatus::NeedsHuman,
@@ -225,6 +373,9 @@ pub(super) fn assemble_and_persist_reports(
     let mcp_tool_calls = ctx
         .envelope
         .map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
+    let mcp_tool_time_ms = ctx
+        .envelope
+        .map_or(0, |e| e.mcp_heartbeat.total_tool_duration_ms);
     let ledger_summary = ctx
         .envelope
         .and_then(|e| e.ledger_summary.as_deref())
@@ -254,10 +405,22 @@ pub(super) fn assemble_and_persist_reports(
             .or_else(|| acceptance_history.last().map(|a| a.passed))
     };
     let acceptance_summary = format_acceptance_summary(&acceptance_history);
+    let acceptance_ms = acceptance_history.iter().fold(0u64, |sum, attempt| {
+        sum.saturating_add(attempt.total_duration_ms)
+    });
+    let metrics = TaskMetrics {
+        mcp_tool_calls,
+        mcp_tool_time_ms,
+        acceptance_ms,
+        total_ms: duration_ms,
+        ..Default::default()
+    };
     let safe = |text: &str| ctx.redactor.redact(TextKind::Source, text);
     let chat_url = ctx.chat_url.as_deref().map(safe);
     let ui_mode = ctx.web_meta.ui_mode.as_deref().map(safe);
     let web_model = ctx.web_meta.web_model.as_deref().map(safe);
+    let target_id = ctx.web_meta.target_id.as_deref().map(safe);
+    let send_phase = ctx.web_meta.send_phase.as_deref().map(safe);
     let requested_models = ctx
         .requested_models
         .iter()
@@ -298,6 +461,12 @@ pub(super) fn assemble_and_persist_reports(
         review: None,
         isolation: None,
         retry_after_sec: None,
+        model_source: ctx.web_meta.model_source.clone(),
+        prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
+        target_id: target_id.clone(),
+        send_phase: send_phase.clone(),
+        metrics: metrics.clone(),
+        ..Default::default()
     };
     let saved_to_requested_path = persist_with_recovery(
         &mut full_report,
@@ -353,6 +522,12 @@ pub(super) fn assemble_and_persist_reports(
         review: None,
         isolation: None,
         retry_after_sec: None,
+        model_source: ctx.web_meta.model_source.clone(),
+        prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
+        target_id,
+        send_phase,
+        metrics,
+        ..Default::default()
     };
     ReportPersistence {
         report,
@@ -372,31 +547,57 @@ pub(super) fn update_persisted_full_report(compact: &mut DelegateReport) {
 }
 
 pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::Result<()> {
-    let mut full: FullDelegateReport = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => FullDelegateReport {
-            task_id: compact.task_id.clone(),
-            duration_ms: compact.duration_ms,
-            mcp_tool_calls: compact.mcp_tool_calls,
-            chat_url: compact.chat_url.clone(),
-            ui_mode: compact.ui_mode.clone(),
-            web_model: compact.web_model.clone(),
-            requested_models: compact.requested_models.clone(),
-            acceptance_passed: compact.acceptance_passed,
-            acceptance_attempts: compact.acceptance_attempts,
-            acceptance_summary: compact.acceptance_summary.clone(),
-            summary: compact.summary.clone(),
-            changed_files: compact.changed_files.clone(),
-            git_diff_stat: compact.git_diff_stat.clone(),
-            risk_points: compact.risk_points.clone(),
-            questions: compact.questions.clone(),
-            blockers: compact.blockers.clone(),
-            partial_output: compact.partial_output,
-            web_reply_excerpt: compact.web_reply_excerpt.clone(),
-            ..Default::default()
-        },
-        Err(error) => return Err(error),
-    };
+    let mut full: FullDelegateReport =
+        match crate::budgets::read_file(path, crate::budgets::REPORT_BYTES) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => FullDelegateReport {
+                task_id: compact.task_id.clone(),
+                duration_ms: compact.duration_ms,
+                mcp_tool_calls: compact.mcp_tool_calls,
+                chat_url: compact.chat_url.clone(),
+                ui_mode: compact.ui_mode.clone(),
+                web_model: compact.web_model.clone(),
+                requested_models: compact.requested_models.clone(),
+                acceptance_passed: compact.acceptance_passed,
+                acceptance_attempts: compact.acceptance_attempts,
+                acceptance_summary: compact.acceptance_summary.clone(),
+                summary: compact.summary.clone(),
+                changed_files: compact.changed_files.clone(),
+                git_diff_stat: compact.git_diff_stat.clone(),
+                risk_points: compact.risk_points.clone(),
+                questions: compact.questions.clone(),
+                blockers: compact.blockers.clone(),
+                partial_output: compact.partial_output,
+                web_reply_excerpt: compact.web_reply_excerpt.clone(),
+                target_id: compact.target_id.clone(),
+                send_phase: compact.send_phase.clone(),
+                ..Default::default()
+            },
+            Err(error) => return Err(error),
+        };
+    full.partial_output = compact.partial_output;
+    full.worker_error.clone_from(&compact.worker_error);
+    full.report_copy_error
+        .clone_from(&compact.report_copy_error);
+    full.report_copy_pending_since = compact.report_copy_pending_since;
+    full.metrics = compact.metrics.clone();
+    full.model_source.clone_from(&compact.model_source);
+    full.prompt_truncated_bytes = compact.prompt_truncated_bytes;
+    if compact.target_id.is_some() {
+        full.target_id.clone_from(&compact.target_id);
+    }
+    if compact.send_phase.is_some() {
+        full.send_phase.clone_from(&compact.send_phase);
+    }
+    if full.status != compact.status || full.summary.is_empty() {
+        full.summary.clone_from(&compact.summary);
+        full.changed_files.clone_from(&compact.changed_files);
+        full.questions.clone_from(&compact.questions);
+        full.risk_points.clone_from(&compact.risk_points);
+        full.blockers.clone_from(&compact.blockers);
+    }
+    full.acceptance_passed = compact.acceptance_passed;
+    full.acceptance_attempts = compact.acceptance_attempts;
     full.exit_code = compact.exit_code;
     full.exit_reason = compact.exit_reason.clone();
     full.status = compact.status;
@@ -405,6 +606,20 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.isolation = compact.isolation.clone();
     full.retry_after_sec = compact.retry_after_sec;
     write_full_report(&mut full, path)
+}
+
+/// A compact receipt may omit fields or truncate the diff. Only copy the delivery
+/// outcome back into an already finalized full report.
+pub fn save_report_copy_result(
+    source: &Path,
+    target: &Path,
+    error: Option<String>,
+) -> io::Result<()> {
+    let bytes = crate::budgets::read_file(source, crate::budgets::REPORT_BYTES)?;
+    let mut full: FullDelegateReport = serde_json::from_slice(&bytes)?;
+    full.report_copy_pending_since = None;
+    full.report_copy_error = error;
+    write_full_report(&mut full, target)
 }
 
 fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
@@ -491,7 +706,7 @@ fn write_full_report(report: &mut FullDelegateReport, target: &Path) -> io::Resu
     let abs_target = fs::canonicalize(parent)?.join(name);
     report.report_path = Some(strip_verbatim_prefix(&abs_target).display().to_string());
     let save = || {
-        let bytes = serde_json::to_vec_pretty(&report)?;
+        let bytes = crate::budgets::encode_json(&report, crate::budgets::REPORT_BYTES)?;
         let mut temp = NamedTempFile::new_in(parent)?;
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
@@ -538,6 +753,9 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         trimmed.git_diff_stat = truncate_utf8(&trimmed.git_diff_stat, cap, "…");
         if let Some(isolation) = &mut trimmed.isolation {
             isolation.diff_stat = truncate_utf8(&isolation.diff_stat, cap, "…");
+            if let Some(reason) = &mut isolation.preservation_error {
+                *reason = truncate_utf8(reason, cap.max(128), "…");
+            }
         }
         trimmed.summary = truncate_utf8(&trimmed.summary, cap.max(128), "…");
         if let Some(ref mut action) = trimmed.action_required {
@@ -590,26 +808,142 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         }
     }
     trimmed.review = None;
-    for keep_paths in [true, false] {
-        if !keep_paths {
-            trimmed.report_path = None;
-            if let Some(isolation) = &mut trimmed.isolation {
-                isolation.patch_path = None;
-            }
-        }
-        if let Ok(text) = serde_json::to_string(&trimmed)
-            && text.len() <= max_bytes
-        {
-            return text;
-        }
+    // Paths are actionable recovery coordinates. Never truncate a path into a
+    // plausible but unusable value, or discard isolation state for ordinary prose.
+    if let Some(text) = recovery_fallback(report, max_bytes) {
+        return text;
     }
     let minimal = serde_json::json!({
         "task_id": report.task_id, "status": report.status, "exit_code": report.exit_code, "exit_reason": report.exit_reason
     }).to_string();
     if minimal.len() <= max_bytes {
         minimal
+    } else if max_bytes >= 39 {
+        format!("{{\"exit_code\":{},\"truncated\":true}}", report.exit_code)
     } else {
         "{}".into()
+    }
+}
+
+fn recovery_fallback(report: &DelegateReport, max_bytes: usize) -> Option<String> {
+    let isolation = report.isolation.as_ref()?;
+    let mut receipt = serde_json::json!({
+        "task_id": report.task_id, "status": report.status,
+        "exit_code": report.exit_code, "exit_reason": report.exit_reason,
+        "report_path": report.report_path,
+        "isolation": {
+            "artifact_status": isolation.artifact_status,
+            "retained_worktree": isolation.retained_worktree,
+            "recovery_path": isolation.recovery_path,
+            "delivery_patch_path": isolation.delivery_patch_path,
+            "recovery_sha256": isolation.recovery_sha256,
+            "delivery_tree": isolation.delivery_tree,
+            "merge_command": isolation.merge_command,
+            "patch_applicable": isolation.patch_applicable,
+            "preservation_error": isolation.preservation_error.as_ref().map(|reason| truncate_utf8(reason, 256, "…")),
+        }
+    });
+    let fields = [
+        "preservation_error",
+        "delivery_tree",
+        "recovery_sha256",
+        "merge_command",
+        "delivery_patch_path",
+    ];
+    for field in fields {
+        let text = receipt.to_string();
+        if text.len() <= max_bytes {
+            return Some(text);
+        }
+        receipt["isolation"].as_object_mut()?.remove(field);
+    }
+    receipt.as_object_mut()?.remove("exit_reason");
+    let text = receipt.to_string();
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    receipt.as_object_mut()?.remove("report_path");
+    let text = receipt.to_string();
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    // Prefer the retained workspace for blocked recovery; otherwise prefer the
+    // verified raw artifact. The full report retains all omitted coordinates.
+    if isolation.retained_worktree.is_some() {
+        receipt["isolation"]
+            .as_object_mut()?
+            .remove("recovery_path");
+    } else {
+        receipt["isolation"]
+            .as_object_mut()?
+            .remove("retained_worktree");
+    }
+    let text = receipt.to_string();
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    receipt["isolation"]
+        .as_object_mut()?
+        .remove("recovery_path");
+    receipt["isolation"]
+        .as_object_mut()?
+        .remove("retained_worktree");
+    receipt["isolation"]["recovery_details_omitted"] = serde_json::json!(true);
+    let text = receipt.to_string();
+    (text.len() <= max_bytes).then_some(text)
+}
+
+fn append_isolation_markdown(out: &mut String, isolation: &crate::runtime_state::IsolationResult) {
+    if let Some(status) = &isolation.artifact_status {
+        out.push_str(&format!("- **Artifact status**: `{status}`\n"));
+    }
+    if let Some(path) = &isolation.retained_worktree {
+        out.push_str(&format!(
+            "- **Retained worktree**: `{}` (do not remove before verified recovery)\n",
+            strip_verbatim_prefix(path).display()
+        ));
+    }
+    if let Some(path) = &isolation.recovery_path {
+        out.push_str(&format!(
+            "- **Private recovery artifact**: `{}`\n",
+            strip_verbatim_prefix(path).display()
+        ));
+    }
+    if let Some(reason) = &isolation.preservation_error {
+        out.push_str(&format!(
+            "- **Preservation error**: {}\n",
+            truncate_utf8(reason, 256, "…")
+        ));
+    }
+    if let Some(path) = &isolation.delivery_patch_path {
+        out.push_str(&format!(
+            "- **Private delivery patch**: `{}`\n",
+            strip_verbatim_prefix(path).display()
+        ));
+    }
+    if let Some(hash) = &isolation.recovery_sha256 {
+        out.push_str(&format!("- **Recovery SHA256**: `{hash}`\n"));
+    }
+    if let Some(tree) = &isolation.delivery_tree {
+        out.push_str(&format!("- **Delivery tree**: `{tree}`\n"));
+    }
+    out.push_str(&format!(
+        "- **Isolation branch**: `{}`\n",
+        isolation.isolation_branch
+    ));
+    if let Some(command) = &isolation.merge_command {
+        out.push_str(&format!("- **Merge command**: `{command}`\n"));
+    }
+    if let Some(path) = &isolation.patch_path {
+        out.push_str(&format!(
+            "- **Inspection patch**: `{}` ({})\n",
+            strip_verbatim_prefix(path).display(),
+            if isolation.patch_applicable {
+                "applicable text patch"
+            } else {
+                "inspection only; do not apply"
+            }
+        ));
     }
 }
 
@@ -631,16 +965,7 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
                 out.push_str(&format!("- **Full Report**: `{path}`\n"));
             }
             if let Some(isolation) = &report.isolation {
-                out.push_str(&format!(
-                    "- **Isolation branch** `{}`\n",
-                    isolation.isolation_branch
-                ));
-                if let Some(command) = &isolation.merge_command {
-                    out.push_str(&format!("- **Merge command** `{command}`\n"));
-                }
-                if let Some(path) = &isolation.patch_path {
-                    out.push_str(&format!("- **Patch** `{}`\n", path.display()));
-                }
+                append_isolation_markdown(&mut out, isolation);
             }
             if let Some(retry) = report.retry_after_sec {
                 out.push_str(&format!("- **Retry after** {retry}s\n"));
@@ -668,6 +993,18 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
                 }
             }
             out.push_str(&format!("\n### Summary\n{}\n", report.summary));
+            if let Some(error) = &report.report_copy_error {
+                out.push_str(&format!("\nReport copy failed: {error}\n"));
+            }
+            if let Some(error) = &report.worker_error {
+                out.push_str(&format!("\nWorker: {error}\n"));
+            }
+            if !report.questions.is_empty() {
+                out.push_str("\n### Questions\n");
+                for question in &report.questions {
+                    out.push_str(&format!("- {question}\n"));
+                }
+            }
             if !report.blockers.is_empty() {
                 out.push_str("\n### Blockers\n");
                 for blocker in &report.blockers {
@@ -699,45 +1036,183 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
     }
 }
 
-pub(super) fn compute_git_diff_stat(root: &Path) -> String {
-    let output = std::process::Command::new("git")
-        .current_dir(strip_verbatim_prefix(root))
-        .args([
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--stat",
-            "--",
-            ".",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output();
-    match output {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => String::new(),
+impl ReportContext<'_> {
+    pub(super) async fn git_stat(&self) -> String {
+        let Some(root) = self.workspace_root else {
+            return "[Git status unavailable: workspace unknown]".into();
+        };
+        let base = self
+            .envelope
+            .and_then(|env| env.task.base_head.as_deref())
+            .or(self.web_meta.base_head.as_deref());
+        match Box::pin(workspace_changes(root, base)).await {
+            Ok(stat) => stat,
+            Err(e) => format!("[Git status unavailable: {e}]"),
+        }
     }
 }
 
-pub(super) fn has_workspace_git_diff(root: &Path) -> bool {
-    if !compute_git_diff_stat(root).trim().is_empty() {
-        return true;
+async fn workspace_changes(root: &Path, base: Option<&str>) -> io::Result<String> {
+    use crate::process::{CaptureMode, run_with_capture};
+    let token = tokio_util::sync::CancellationToken::new();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut summary = String::new();
+    let mut diff = vec!["diff", "--no-ext-diff", "--no-textconv", "--stat"];
+    if let Some(base) = base {
+        if !(7..=64).contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other("invalid base commit"));
+        }
+        diff.push(base);
     }
-    let output = std::process::Command::new("git")
-        .current_dir(strip_verbatim_prefix(root))
-        .args([
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--stat",
-            "--",
-            ".",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output();
-    output.ok().is_some_and(|out| {
-        out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-    })
+    for args in [
+        diff,
+        vec!["status", "--porcelain=v1", "--untracked-files=normal"],
+    ] {
+        let mut command = crate::git_diff::git(root);
+        command.args(&args).args(super::worktree::FULL_SCOPE);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if remaining == 0 {
+            return Err(io::Error::other("timeout"));
+        }
+        let result = run_with_capture(
+            command,
+            remaining,
+            65536,
+            CaptureMode::Prefix,
+            token.clone(),
+        )
+        .await?;
+        if result.timed_out || result.cancelled {
+            return Err(io::Error::other("timeout or cancellation"));
+        }
+        if result.exit_code != Some(0) {
+            return Err(io::Error::other(format!(
+                "git {} failed ({:?})",
+                args[0], result.exit_code
+            )));
+        }
+        if args[0] == "status" && !summary.is_empty() {
+            for line in result.stdout.lines().filter(|line| line.starts_with("?? ")) {
+                summary.push_str(line);
+                summary.push('\n');
+            }
+        } else {
+            summary.push_str(&result.stdout);
+        }
+        if result.stdout_truncated {
+            summary.push_str("\n[Git output truncated]\n");
+        }
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod artifact_receipt_tests {
+    use super::*;
+    use crate::runtime_state::IsolationResult;
+
+    #[tokio::test]
+    async fn review_detects_untracked_staged_and_already_committed_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        assert!(workspace_changes(root, None).await.is_err());
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "--short", "HEAD"]);
+        for internal in [".mcp-trash", ".runtime"] {
+            fs::create_dir(root.join(internal)).unwrap();
+            fs::write(root.join(internal).join("state.json"), "{}").unwrap();
+        }
+        assert!(
+            workspace_changes(root, Some(&base))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(root.join("added.txt"), "new\n").unwrap();
+        for args in [&["add", "added.txt"][..], &["commit", "-m", "task"], &[]] {
+            let changes = workspace_changes(root, Some(&base)).await.unwrap();
+            assert!(changes.contains("added.txt"), "{changes}");
+            if !args.is_empty() {
+                git(args);
+            }
+        }
+    }
+
+    fn retained_report() -> DelegateReport {
+        DelegateReport {
+            task_id: "t_recovery".into(),
+            summary: "large summary".repeat(1000),
+            changed_files: vec!["large path".repeat(1000)],
+            report_path: Some("/private/reports/full.json".into()),
+            isolation: Some(IsolationResult {
+                isolation_branch: "branch".repeat(1000),
+                artifact_status: Some("worktree_retained".into()),
+                retained_worktree: Some("/private/worktrees/task".into()),
+                recovery_path: Some("/private/recovery/task.patch".into()),
+                preservation_error: Some("failed to verify".repeat(1000)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn bounded_fallback_preserves_recovery_status_and_complete_location() {
+        let report = retained_report();
+        let text = serialize_bounded_json(&report, 600);
+        assert!(text.len() <= 600);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["isolation"]["artifact_status"], "worktree_retained");
+        assert_eq!(
+            value["isolation"]["retained_worktree"],
+            "/private/worktrees/task"
+        );
+        assert_eq!(
+            value["isolation"]["recovery_path"],
+            "/private/recovery/task.patch"
+        );
+    }
+    #[test]
+    fn oversized_recovery_path_is_explicitly_omitted_and_never_truncated() {
+        let mut report = retained_report();
+        report.isolation.as_mut().unwrap().retained_worktree = Some("long".repeat(3000).into());
+        report.isolation.as_mut().unwrap().recovery_path = None;
+        let text = serialize_bounded_json(&report, 300);
+        assert!(text.len() <= 300);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["isolation"]["artifact_status"], "worktree_retained");
+        assert_eq!(value["isolation"]["recovery_details_omitted"], true);
+        assert!(value["isolation"].get("retained_worktree").is_none());
+    }
+    #[test]
+    fn human_receipt_distinguishes_private_recovery_and_inspection_patch() {
+        let mut report = retained_report();
+        let isolation = report.isolation.as_mut().unwrap();
+        isolation.patch_path = Some("/reports/diagnostic.patch".into());
+        let mut text = String::new();
+        append_isolation_markdown(&mut text, isolation);
+        assert!(text.starts_with("- **Artifact status**: `worktree_retained`"));
+        assert!(text.contains("**Retained worktree**: `/private/worktrees/task`"));
+        assert!(text.contains("**Private recovery artifact**"));
+        assert!(text.contains("inspection only; do not apply"));
+    }
 }

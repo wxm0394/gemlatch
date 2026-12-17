@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{SecondsFormat, Utc};
+use crate::clock::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -13,7 +13,7 @@ use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{SandboxError, SandboxPath};
 
 const STATE_PATH: &str = ".mcp-trash/state.json";
-const RECENT_LIMIT: usize = 10;
+pub(crate) const RECENT_LIMIT: usize = 10;
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -109,6 +109,11 @@ impl WorkspaceLedger {
         match fs::read(path) {
             Ok(bytes) => {
                 ledger.data = serde_json::from_slice(&bytes)?;
+                let root = ledger.sandbox.root();
+                ledger
+                    .data
+                    .recent_edits
+                    .retain(|edit| !crate::snapshot::unpublished_patch(root, &edit.snapshot_id));
                 let excess = ledger.data.recent_edits.len().saturating_sub(RECENT_LIMIT);
                 ledger.data.recent_edits.drain(..excess);
                 let excess = ledger
@@ -169,7 +174,7 @@ impl WorkspaceLedger {
         snapshot_id: &str,
     ) -> Result<(), LedgerError> {
         let mut next = self.data.clone();
-        for (path, diff) in edits {
+        for (path, _) in edits {
             let relative = Path::new(path);
             let invalid = if self.sandbox.is_unrestricted() {
                 relative.as_os_str().is_empty()
@@ -194,6 +199,8 @@ impl WorkspaceLedger {
             if invalid {
                 return Err(LedgerError::InvalidPath(path.clone()));
             }
+        }
+        for (path, diff) in &edits[edits.len().saturating_sub(RECENT_LIMIT)..] {
             next.recent_edits.push(EditRecord {
                 path: path.clone(),
                 timestamp: now(),
@@ -307,6 +314,9 @@ impl WorkspaceLedger {
 
     pub fn render_summary(&self) -> String {
         let mut text = String::from("[WORKSPACE LEDGER]\n");
+        if let Some(last) = self.data.recent_edits.last() {
+            text.push_str(&format!("last_snapshot: {}\n", last.snapshot_id));
+        }
         match &self.data.last_check {
             Some(check) => {
                 let status = if check.status == CheckStatus::Pass {
@@ -393,7 +403,7 @@ impl WorkspaceLedger {
         Ok(self.sandbox.resolve_for_write(STATE_PATH)?)
     }
 
-    fn commit(&mut self, next: LedgerData) -> Result<(), LedgerError> {
+    pub(crate) fn commit(&mut self, next: LedgerData) -> Result<(), LedgerError> {
         let path = self.storage_path()?;
         let parent = path.parent().expect("state path has a parent");
         fs::create_dir_all(parent)?;
@@ -456,6 +466,26 @@ mod tests {
         assert!(summary.len() <= 1024);
         assert!(summary.contains("last_check: fail"));
         assert!(summary.contains("资料/11.rs"));
+    }
+
+    #[test]
+    fn restart_omits_unpublished_patch_but_keeps_older_history() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let mut ledger = WorkspaceLedger::load(root).unwrap();
+        let previous = "20261214_093000_100";
+        let pending = "20261214_093001_100";
+        ledger.record_edit("first.txt", previous, "first").unwrap();
+        ledger.record_edit("second.txt", pending, "second").unwrap();
+        let dir = root.join(".mcp-trash").join(pending);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("patch.json"), "{}").unwrap();
+        let loaded = WorkspaceLedger::load(root).unwrap();
+        assert_eq!(loaded.data().recent_edits.len(), 1);
+        assert_eq!(loaded.data().recent_edits[0].snapshot_id, previous);
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        let published = WorkspaceLedger::load(root).unwrap();
+        assert_eq!(published.data().recent_edits.len(), 2);
     }
 
     #[test]

@@ -60,6 +60,27 @@ pub(crate) fn git(root: &Path) -> Command {
     command
 }
 
+pub async fn resolve_git_head(root: &Path) -> Option<String> {
+    let mut command = git(root);
+    command.args(["rev-parse", "--verify", "HEAD"]);
+    let result = run_with_capture(
+        command,
+        3000,
+        4096,
+        CaptureMode::Prefix,
+        CancellationToken::new(),
+    )
+    .await
+    .ok()?;
+    let head = result.stdout.trim();
+    (result.exit_code == Some(0)
+        && !result.timed_out
+        && !result.truncated
+        && matches!(head.len(), 40 | 64)
+        && head.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| head.to_owned())
+}
+
 pub async fn diff(
     sandbox: &SandboxPath,
     args: GitDiffArgs,
@@ -79,6 +100,7 @@ pub async fn diff(
         return Err(io::Error::other("context_lines must not exceed 1000"));
     }
     let unrestricted = sandbox.is_unrestricted();
+    let mut scope_file = None;
     let mut cwd = if let Some(sub) = args.subpath.as_deref() {
         if !unrestricted {
             let sub_path = Path::new(sub);
@@ -102,6 +124,10 @@ pub async fn diff(
             .resolve_existing_in_root(sub)
             .map_err(io::Error::other)?;
         if resolved.is_file() {
+            if redactor.is_sensitive_read(Path::new(sub), &resolved) {
+                return Err(io::Error::other("git_diff refused a sensitive file"));
+            }
+            scope_file = Some(resolved.clone());
             resolved
                 .parent()
                 .map(Path::to_path_buf)
@@ -145,6 +171,8 @@ pub async fn diff(
     }
 
     let mut pathspecs = Vec::new();
+    let filtered = !raw_paths.is_empty();
+    let scope = scope_file.as_deref().unwrap_or(&cwd);
     for input in raw_paths {
         let path = Path::new(&input);
         if !unrestricted {
@@ -176,7 +204,19 @@ pub async fn diff(
                 .components()
                 .filter(|part| matches!(part, Component::Normal(_)))
                 .collect::<std::path::PathBuf>();
-            let relative = literal.to_string_lossy().replace('\\', "/");
+            let absolute = sandbox.root().join(literal);
+            let selected = if absolute.starts_with(scope) {
+                absolute.as_path()
+            } else if scope.starts_with(&absolute) {
+                scope
+            } else {
+                continue;
+            };
+            let relative = selected
+                .strip_prefix(&cwd)
+                .map_err(io::Error::other)?
+                .to_string_lossy()
+                .replace('\\', "/");
             pathspecs.push(format!(
                 ":(literal){}",
                 if relative.is_empty() { "." } else { &relative }
@@ -191,23 +231,37 @@ pub async fn diff(
             if redactor.is_sensitive_read(path, &resolved) {
                 return Err(io::Error::other("git_diff refused a sensitive file"));
             }
-            let spec = if let Ok(rel) = resolved.strip_prefix(&cwd) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.is_empty() {
-                    ".".to_owned()
-                } else {
-                    rel_str
-                }
+            let selected = if args.subpath.is_none() || resolved.starts_with(scope) {
+                resolved.as_path()
+            } else if scope.starts_with(&resolved) {
+                scope
             } else {
-                strip_verbatim_prefix(&resolved)
-                    .to_string_lossy()
-                    .replace('\\', "/")
+                continue;
             };
-            pathspecs.push(format!(":(literal){spec}"));
+            let spec = selected
+                .strip_prefix(&cwd)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| strip_verbatim_prefix(selected).to_path_buf());
+            let spec = spec.to_string_lossy().replace('\\', "/");
+            pathspecs.push(format!(
+                ":(literal){}",
+                if spec.is_empty() { "." } else { &spec }
+            ));
         }
     }
     if pathspecs.is_empty() {
-        pathspecs.push(":(literal).".into());
+        if filtered {
+            return Ok(("(no tracked changes)\n".into(), 0));
+        }
+        let spec = scope
+            .strip_prefix(&cwd)
+            .map_err(io::Error::other)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        pathspecs.push(format!(
+            ":(literal){}",
+            if spec.is_empty() { "." } else { &spec }
+        ));
     }
     // Exclude generated/internal paths even in an unfiltered diff. Pathspec magic
     // comes only from us; callers' strings above are always literal pathspecs.

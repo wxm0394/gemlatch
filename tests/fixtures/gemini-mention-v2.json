@@ -1,0 +1,91 @@
+{
+  "source": "Gemini Web live CDP inspection on 2026-12-16: at-mentions-v2 grouped overlay and inline-chip DOM",
+  "mentionOptionSelectors": [
+    ".at-mentions-v2-item",
+    ".cdk-overlay-container [role=\"menuitem\"]",
+    ".cdk-overlay-container [role=\"option\"]",
+    "[role=\"option\"]",
+    "[role=\"menuitem\"]",
+    "mat-option",
+    ".mention-item",
+    "gem-menu-item"
+  ],
+  "inputSelectors": [
+    "div.ql-editor[contenteditable=\"true\"]",
+    "rich-textarea [contenteditable=\"true\"]",
+    "div[role=\"textbox\"][contenteditable=\"true\"]"
+  ],
+  "mentionChipSelectors": [
+    "[data-at-mention-chip=\"true\"]",
+    "[data-chip-raw-text]",
+    ".inline-chip-pill",
+    ".inline-chip",
+    "[contenteditable=\"false\"][data-mention]",
+    "[data-mention]",
+    "[contenteditable=\"false\"]",
+    "[class*=\"mention\"]",
+    "[class*=\"chip\"]",
+    "[aria-selected=\"true\"]"
+  ],
+  "menuGroups": [
+    {
+      "title": "Connectors",
+      "items": [
+        {
+          "ariaLabel": "MY",
+          "title": "MY",
+          "subtitle": "MCP connector",
+          "disabled": false,
+          "rect": { "left": 100, "top": 200, "width": 220, "height": 40 }
+        },
+        {
+          "ariaLabel": "Gemlatch · Connector",
+          "title": "Gemlatch · Connector",
+          "subtitle": "",
+          "disabled": false,
+          "rect": { "left": 100, "top": 244, "width": 220, "height": 40 }
+        },
+        {
+          "ariaLabel": "Codex (MCP)",
+          "title": "Codex (MCP)",
+          "subtitle": "",
+          "disabled": false,
+          "rect": { "left": 100, "top": 288, "width": 220, "height": 40 }
+        },
+        {
+          "ariaLabel": "DisabledApp",
+          "title": "DisabledApp",
+          "subtitle": "Unavailable",
+          "disabled": true,
+          "rect": { "left": 100, "top": 332, "width": 220, "height": 40 }
+        }
+      ]
+    },
+    {
+      "title": "Styles",
+      "items": [
+        {
+          "ariaLabel": "MYExtra",
+          "title": "MYExtra",
+          "subtitle": "Style preset",
+          "disabled": false,
+          "rect": { "left": 100, "top": 380, "width": 220, "height": 40 }
+        },
+        {
+          "ariaLabel": "Drive",
+          "title": "Drive",
+          "subtitle": "Google Workspace",
+          "disabled": false,
+          "rect": { "left": 100, "top": 424, "width": 220, "height": 40 }
+        },
+        {
+          "ariaLabel": "Calendar",
+          "title": "Calendar",
+          "subtitle": "Google Workspace",
+          "disabled": false,
+          "rect": { "left": 100, "top": 468, "width": 220, "height": 40 }
+        }
+      ]
+    }
+  ]
+}

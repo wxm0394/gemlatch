@@ -22,7 +22,12 @@ pub enum GuardError {
 /// Tracks cancellable calls and enforces a hard upper timeout bound.
 #[derive(Clone, Default)]
 pub struct ExecutionGuard {
-    active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active: Arc<Mutex<HashMap<String, ActiveExecution>>>,
+}
+
+struct ActiveExecution {
+    task_id: Option<String>,
+    token: CancellationToken,
 }
 
 impl ExecutionGuard {
@@ -31,6 +36,14 @@ impl ExecutionGuard {
     }
 
     pub fn register(&self, call_id: impl Into<String>) -> Result<CancellationToken, GuardError> {
+        self.register_for_task(call_id, None)
+    }
+
+    fn register_for_task(
+        &self,
+        call_id: impl Into<String>,
+        task_id: Option<String>,
+    ) -> Result<CancellationToken, GuardError> {
         let call_id = call_id.into();
         let mut active = self
             .active
@@ -41,7 +54,13 @@ impl ExecutionGuard {
         }
 
         let token = CancellationToken::new();
-        active.insert(call_id, token.clone());
+        active.insert(
+            call_id,
+            ActiveExecution {
+                task_id,
+                token: token.clone(),
+            },
+        );
         Ok(token)
     }
 
@@ -51,7 +70,7 @@ impl ExecutionGuard {
             .lock()
             .expect("execution registry mutex poisoned")
             .get(call_id)
-            .cloned();
+            .map(|call| call.token.clone());
         if let Some(token) = token {
             token.cancel();
             true
@@ -61,12 +80,24 @@ impl ExecutionGuard {
     }
 
     pub fn cancel_all(&self) -> usize {
+        self.cancel_matching(None)
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> usize {
+        self.cancel_matching(Some(task_id))
+    }
+
+    fn cancel_matching(&self, task_id: Option<&str>) -> usize {
         let tokens: Vec<_> = self
             .active
             .lock()
             .expect("execution registry mutex poisoned")
             .values()
-            .cloned()
+            .filter(|call| {
+                !call.token.is_cancelled()
+                    && (task_id.is_none() || call.task_id.as_deref() == task_id)
+            })
+            .map(|call| call.token.clone())
             .collect();
         for token in &tokens {
             token.cancel();
@@ -105,8 +136,18 @@ impl ExecutionGuard {
     where
         F: Future,
     {
+        self.run_for_task(call_id, None, timeout_ms, future).await
+    }
+
+    pub(crate) async fn run_for_task<F: Future>(
+        &self,
+        call_id: impl Into<String>,
+        task_id: Option<String>,
+        timeout_ms: u64,
+        future: F,
+    ) -> Result<F::Output, GuardError> {
         let call_id = call_id.into();
-        let token = self.register(call_id.clone())?;
+        let token = self.register_for_task(call_id.clone(), task_id)?;
         let effective_timeout_ms = timeout_ms;
         let timeout = Duration::from_millis(effective_timeout_ms);
 

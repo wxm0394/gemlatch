@@ -1,13 +1,13 @@
-"""Local release-binary smoke client. Does not start servers or mutate the workspace.
+"""HTTP/MCP regression smoke.
 
-Start the gateway yourself (see README), then run this against it; private keys
-and URLs are never printed.
-
-    python tests/http_smoke.py --port 3006 --key-file .runtime/secret.key \\
-        --exe target/release/gemlatch.exe --root . --log .runtime/smoke.log
+--isolated starts disposable safe/full-mode services and a temporary Rust workspace,
+checks cleanup, and never contacts Gemini. Existing-service mode requires --port,
+--key-file and --root; dual-mode checks still launch disposable services.
+--allowlist supports testing a distribution archive without a source checkout.
 """
 import argparse
 import datetime
+import contextlib
 import http.client
 import json
 from pathlib import Path
@@ -45,26 +45,28 @@ def _spawn_server(exe, root, allowlist, port, key_path, enable):
     process = subprocess.Popen(
         arguments, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
-    deadline = time.time() + 12
-    while time.time() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"spawned server exited early rc={process.returncode}")
-        try:
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"spawned server exited early rc={process.returncode}")
             try:
-                connection.request("GET", "/health")
-                response = connection.getresponse()
-                body = response.read()
-                if response.status == 200:
-                    return process, json.loads(body)
-            finally:
-                connection.close()
-        except Exception:
-            pass
-        time.sleep(0.1)
-    process.kill()
-    process.wait()
-    raise RuntimeError("spawned server did not become healthy")
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                try:
+                    connection.request("GET", "/health")
+                    response = connection.getresponse()
+                    body = response.read()
+                    if response.status == 200:
+                        return process, json.loads(body)
+                finally:
+                    connection.close()
+            except Exception:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError("spawned server did not become healthy")
+    except BaseException:
+        _stop_server(process)
+        raise
 
 
 def _rpc_port(port, key, method, params=None):
@@ -83,9 +85,13 @@ def _rpc_port(port, key, method, params=None):
         connection.close()
 
 
-def _verify_dual_mode(exe, log):
-    allowlist = _repo_allowlist(exe)
-    base = Path(tempfile.mkdtemp(prefix="b3-dualmode-"))
+def _verify_dual_mode(exe, log, allowlist):
+    with tempfile.TemporaryDirectory(prefix="gemlatch-dualmode-") as directory:
+        _verify_modes(exe, log, allowlist, Path(directory))
+    assert not Path(directory).exists(), "dual-mode temporary directory leaked"
+    log("dual-mode services stopped and temporary directory removed")
+
+def _verify_modes(exe, log, allowlist, base):
 
     safe_root = base / "safe"
     safe_root.mkdir()
@@ -126,15 +132,15 @@ def _verify_dual_mode(exe, log):
         reply = _rpc_port(enabled_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
         assert len(names) == 9 and "shell_exec" in names, names
-        if sys.platform == "win32":
-            reply = _rpc_port(
-                enabled_port, key, "tools/call",
-                {"name": "shell_exec", "arguments": {
-                    "command": "[Console]::WriteLine('ok')", "timeout_ms": 15000}},
-            )
-            assert "error" not in reply, reply
-            text = "".join(item.get("text", "") for item in reply["result"]["content"])
-            assert "ok" in text, text
+        command = "[Console]::WriteLine('ok')" if sys.platform == "win32" else "printf 'ok\\n'"
+        reply = _rpc_port(
+            enabled_port, key, "tools/call",
+            {"name": "shell_exec", "arguments": {"command": command, "timeout_ms": 15000}},
+        )
+        assert "error" not in reply, reply
+        assert not reply["result"].get("isError", False), reply
+        text = "".join(item.get("text", "") for item in reply["result"]["content"])
+        assert "ok" in text, text
         log("full-mode spawn (--enable-shell-exec): tools=9 shell_exec=true; shell_exec executes")
     finally:
         process.kill()
@@ -144,11 +150,42 @@ def _verify_dual_mode(exe, log):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=3006)
-    parser.add_argument("--key-file", required=True, type=Path)
+    parser.add_argument("--key-file", type=Path)
     parser.add_argument("--exe", required=True, type=Path)
-    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--root", type=Path)
     parser.add_argument("--log", required=True, type=Path)
+    parser.add_argument("--allowlist", type=Path)
+    parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
+    args.exe = args.exe.resolve()
+    args.allowlist = (args.allowlist or _repo_allowlist(args.exe)).resolve()
+    with contextlib.ExitStack() as stack:
+        if args.isolated:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="gemlatch-smoke-"))
+            args.root = Path(directory) / "workspace"
+            (args.root / "src").mkdir(parents=True)
+            (args.root / "Cargo.toml").write_text('[package]\nname = "smoke"\nversion = "0.0.0"\nedition = "2024"\n', encoding="utf-8")
+            (args.root / "src" / "lib.rs").write_text('pub fn smoke() -> bool { true }\n', encoding="utf-8")
+            args.key_file = Path(directory) / "secret.key"
+            args.port = _free_port()
+            process, _ = _spawn_server(args.exe, args.root, args.allowlist, args.port, args.key_file, True)
+            stack.callback(_stop_server, process)
+        elif args.key_file is None or args.root is None:
+            parser.error("existing-service mode requires --key-file and --root")
+        result = _run(args)
+    if args.isolated:
+        assert not Path(directory).exists(), "smoke temporary directory leaked"
+        print("isolated service stopped and temporary directory removed", flush=True)
+    return result
+
+
+def _stop_server(process):
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=10)
+
+
+def _run(args):
     key = args.key_file.read_text(encoding="ascii").rstrip("\r\n")
     assert re.fullmatch(r"[A-Za-z0-9_-]{43}", key), "invalid key format"
     endpoint = "/mcp/" + key
@@ -256,6 +293,23 @@ def main():
             else:
                 assert ".rs:" in text and re.search(r"L\d+", text), "outline must contain actual Rust source signatures"
             log(f"tools/call {name} -> 200 isError={result.get('isError')}; {len(text.encode('utf-8'))} UTF-8 bytes; actual workspace output validated")
+        nested = "1"
+        for _ in range(400):
+            text = ("[" * 120 + nested + "]" * 120).replace("\\", "\\u005c").replace('"', "\\u0022")
+            nested = '{"$serde_json::private::RawValue":"' + text + '"}'
+        connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=25)
+        try:
+            connection.request("POST", endpoint, body=nested.encode(), headers={
+                "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-11-25",
+            })
+            response = connection.getresponse()
+            response.read()
+            assert response.status in (200, 400, 422), response.status
+        finally:
+            connection.close()
+        request("GET", "/health")
+        log("RUSTSEC-2026-0650 payload handled by MCP; process remains healthy")
         # Exercise tunnel-style headers only against our loopback server.
         forwarded = rpc("tools/list", extra_headers={"Host": "tunnel.example", "X-Forwarded-For": "1.2.3.4"})
         assert len(forwarded["tools"]) == 9
@@ -277,16 +331,16 @@ def main():
             ("non-loopback host", ["--root", str(args.root), "--host", "0.0.0.0"]),
             ("IPv6 host outside CLI allowlist", ["--root", str(args.root), "--host", "::1"]),
         ]:
-            process = subprocess.run([str(args.exe), *flags], capture_output=True, text=True, timeout=10)
+            process = subprocess.run([str(args.exe), *flags], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             assert process.returncode == 1, (label, process.returncode, process.stderr)
             log(f"CLI rejects {label} -> exit(1)")
-        help_result = subprocess.run([str(args.exe), "--help"], capture_output=True, text=True, timeout=10)
+        help_result = subprocess.run([str(args.exe), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         assert help_result.returncode == 0
         for flag in ["--root", "--host", "--port", "--allowlist", "--key-file", "--enable-shell-exec", "--rotate-key"]:
             assert flag in help_result.stdout
         log("CLI --help -> 0; all 7 flags present")
-        _verify_dual_mode(args.exe, log)
-        log("PASS: real release executable + real workspace, read-only tool calls only; no Gemini/browser/cloud connection claimed")
+        _verify_dual_mode(args.exe, log, args.allowlist)
+        log("PASS: executable + workspace HTTP/MCP checks and isolated shell_exec mode checks; no Gemini/browser/cloud connection claimed")
         return 0
     except Exception as error:
         log("FAIL: " + type(error).__name__ + ": " + str(error))

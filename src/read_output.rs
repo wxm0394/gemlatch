@@ -1,6 +1,7 @@
 //! Complete-line batch output with a machine-readable continuation footer.
 use std::fmt::Write;
 use std::io;
+use std::sync::Arc;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -14,9 +15,43 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 use tokio_util::sync::CancellationToken;
 
+pub(crate) struct IndexedText {
+    text: String,
+    offsets: Vec<usize>,
+}
+impl From<String> for IndexedText {
+    fn from(text: String) -> Self {
+        let offsets = text
+            .split_inclusive('\n')
+            .scan(0, |offset, row| {
+                let start = *offset;
+                *offset += row.len();
+                Some(start)
+            })
+            .collect();
+        Self { text, offsets }
+    }
+}
+impl IndexedText {
+    fn line(&self, index: usize) -> &str {
+        let Some(start) = self.offsets.get(index) else {
+            return "";
+        };
+        let end = self
+            .offsets
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        let row = &self.text[*start..end];
+        row.strip_suffix("\r\n")
+            .or_else(|| row.strip_suffix('\n'))
+            .unwrap_or(row)
+    }
+}
+
 pub(crate) struct Fragment {
     pub path: String,
-    pub text: String,
+    pub text: Arc<IndexedText>,
     pub sha256: String,
     pub total: usize,
     pub start: usize,
@@ -32,7 +67,8 @@ pub(crate) fn render(
     let mut output = String::new();
     let mut last = vec![None; fragments.len()];
     // A checkpoint is always a complete header or source line, never partial UTF-8.
-    let mut checkpoints = vec![(0, last.clone())];
+    let mut checkpoints = Vec::new();
+    let mut minimum = None;
     let mut limited = false;
     'files: for (index, fragment) in fragments.iter().enumerate() {
         let total = totals[index];
@@ -40,12 +76,20 @@ pub(crate) fn render(
             "=== {} [Lines {}-{} / {total}, sha256:{}] ===\n",
             fragment.path, fragment.start, fragment.end, fragment.sha256,
         );
+        if minimum.is_none() && fragment.start <= fragment.end {
+            let row = fragment.text.line(fragment.start - 1);
+            minimum = Some((
+                &fragment.path,
+                fragment.start,
+                header.len() + format!("L{}: ", fragment.start).len() + row.len() + 1,
+            ));
+        }
         if output.len().saturating_add(header.len()) > max_bytes {
             limited = true;
             break;
         }
         output.push_str(&header);
-        checkpoints.push((output.len(), last.clone()));
+        checkpoints.push((output.len(), index, None));
         if fragment.start > fragment.end {
             let note = "(no lines in requested range)\n";
             if output.len().saturating_add(note.len()) > max_bytes {
@@ -53,27 +97,21 @@ pub(crate) fn render(
                 break;
             }
             output.push_str(note);
-            checkpoints.push((output.len(), last.clone()));
+            checkpoints.push((output.len(), index, None));
         }
-        for (line, text) in fragment
-            .text
-            .lines()
-            .chain(std::iter::repeat(""))
-            .enumerate()
-            .take(fragment.end)
-            .skip(fragment.start - 1)
-        {
+        for line in fragment.start..=fragment.end {
+            let text = fragment.text.line(line - 1);
             if cancel.is_cancelled() {
                 return Err(io::Error::other("execution was cancelled"));
             }
-            let row = format!("L{}: {text}\n", line + 1);
+            let row = format!("L{line}: {text}\n");
             if output.len().saturating_add(row.len()) > max_bytes {
                 limited = true;
                 break 'files;
             }
             output.push_str(&row);
-            last[index] = Some(line + 1);
-            checkpoints.push((output.len(), last.clone()));
+            last[index] = Some(line);
+            checkpoints.push((output.len(), index, Some(line)));
         }
     }
     if !limited {
@@ -81,10 +119,14 @@ pub(crate) fn render(
     }
     // Remove complete rows as necessary to reserve the entire structured footer.
     // This includes not-yet-started files, so no requested fragment is lost.
-    while let Some((length, last)) = checkpoints.pop() {
+    while let Some((length, index, row)) = checkpoints.pop() {
+        if last.iter().all(Option::is_none) {
+            break;
+        }
+
         let resume = fragments
             .iter()
-            .zip(last)
+            .zip(last.iter().copied())
             .enumerate()
             .filter_map(|(index, (fragment, last))| {
                 let next = last.map_or(fragment.start, |line| line + 1);
@@ -113,6 +155,14 @@ pub(crate) fn render(
             output.push_str(&footer);
             return Ok(output);
         }
+        if let Some(line) = row {
+            last[index] = (line > fragments[index].start).then_some(line - 1);
+        }
+    }
+    if let Some((path, line, required)) = minimum {
+        return Err(io::Error::other(format!(
+            "batch_read cannot fit a complete line plus continuation metadata; {path} line {line} requires at least {required} bytes when requested alone; increase max_response_bytes or narrow the range"
+        )));
     }
     Err(io::Error::other(
         "max_response_bytes is too small for batch_read continuation metadata; increase the limit or shorten the request",
@@ -128,7 +178,7 @@ mod tests {
         let fragments = vec![
             Fragment {
                 path: "中文.txt".into(),
-                text: "中文一行\n".repeat(100),
+                text: Arc::new("中文一行\n".repeat(100).into()),
                 total: 100,
                 sha256: "0123456789abcdef".into(),
                 start: 2,
@@ -136,7 +186,7 @@ mod tests {
             },
             Fragment {
                 path: "next.txt".into(),
-                text: "next\nlast\n".into(),
+                text: Arc::new("next\nlast\n".to_owned().into()),
                 total: 2,
                 sha256: "0123456789abcdef".into(),
                 start: 1,
@@ -163,15 +213,17 @@ mod tests {
     fn oversized_first_line_is_not_partially_reported_as_read() {
         let fragments = vec![Fragment {
             path: "long.txt".into(),
-            text: "中".repeat(1000),
+            text: Arc::new("中".repeat(1000).into()),
             total: 1,
             sha256: "0123456789abcdef".into(),
             start: 1,
             end: 1,
         }];
-        let output = render(&fragments, 512, &CancellationToken::new()).unwrap();
-        assert!(output.contains("\"last_output_line\":null"));
-        assert!(output.contains("\"remaining_start_line\":1"));
-        assert!(!output.contains("L1:"));
+        let error = render(&fragments, 512, &CancellationToken::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("long.txt line 1 requires at least")
+        );
     }
 }

@@ -18,8 +18,10 @@ pub enum DomError {
     Selectors(String),
     #[error("Gemini Web input box not found or not ready")]
     InputNotFound,
-    #[error("failed to submit prompt in Gemini Web ({0})")]
-    SendFailed(String),
+    #[error("Gemini Web could not confirm selection of @{0}")]
+    MentionNotSelected(String),
+    #[error("Gemini Web submission is unconfirmed. Check the conversation before retrying.")]
+    SendFailed,
     #[error("Gemini Web is showing an Allow/Deny approval card.")]
     ApprovalRequired {
         url: String,
@@ -55,6 +57,7 @@ pub struct DomSelectors {
     pub stop_button: Vec<String>,
     pub assistant_message: Vec<String>,
     pub mention_option: Vec<String>,
+    pub mention_chip: Vec<String>,
     pub approval_button: Vec<String>,
     pub mode_button: Vec<String>,
     pub model_picker: Vec<String>,
@@ -94,10 +97,26 @@ impl Default for DomSelectors {
                 "[data-test-id*=\"model-response\"]".into(),
             ],
             mention_option: vec![
+                ".at-mentions-v2-item".into(),
+                ".cdk-overlay-container [role=\"menuitem\"]".into(),
+                ".cdk-overlay-container [role=\"option\"]".into(),
                 "[role=\"option\"]".into(),
                 "[role=\"menuitem\"]".into(),
                 "mat-option".into(),
                 ".mention-item".into(),
+                "gem-menu-item".into(),
+            ],
+            mention_chip: vec![
+                "[data-at-mention-chip=\"true\"]".into(),
+                "[data-chip-raw-text]".into(),
+                ".inline-chip-pill".into(),
+                ".inline-chip".into(),
+                "[contenteditable=\"false\"][data-mention]".into(),
+                "[data-mention]".into(),
+                "[contenteditable=\"false\"]".into(),
+                "[class*=\"mention\"]".into(),
+                "[class*=\"chip\"]".into(),
+                "[aria-selected=\"true\"]".into(),
             ],
             approval_button: vec![
                 "button[aria-label*=\"Allow\"]".into(),
@@ -177,6 +196,10 @@ pub struct PageProbe {
     pub rate_limited: bool,
     pub retry_after_sec: Option<u64>,
     pub input_ready: bool,
+    /// Whether the visible input box currently holds no text. Used to clear leftover drafts
+    /// before dispatch without spending an extra CDP round trip.
+    #[serde(default)]
+    pub input_empty: bool,
     pub send_enabled: bool,
     pub generating: bool,
     pub approval_card_visible: bool,
@@ -261,6 +284,13 @@ const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
 };"#;
 const PROBE_HELPERS: &str = include_str!("gemini_probe.js");
 
+fn mention_probe_helpers() -> &'static str {
+    PROBE_HELPERS
+        .split_once("// === MENTION_HELPERS_START ===")
+        .map(|(_, tail)| tail)
+        .unwrap_or(PROBE_HELPERS)
+}
+
 pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
     Ok(probe_page_inner(cdp, selectors, false).await?.0)
 }
@@ -297,6 +327,13 @@ async fn probe_page_inner(
                 }}
                 return [];
             }};
+            const all = (list) => {{
+                for (const q of list || []) {{
+                    const nodes = Array.from(document.querySelectorAll(q));
+                    if (nodes.length > 0) return nodes;
+                }}
+                return [];
+            }};
             const url = location.href || '';
             const lowerUrl = url.toLowerCase();
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
@@ -326,21 +363,27 @@ async fn probe_page_inner(
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
             const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
-            const replies = allVis(sel.assistant_message);
-            const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '') : '';
+            // When the Chrome window is minimized or hidden, the latest `div.markdown.animate`
+            // can keep `height: 0` while its `textContent` already holds the finished reply
+            // (`innerText` is empty for zero-height nodes). Fall back to zero-size nodes and
+            // `textContent` so read-only nonce tasks still settle in background windows.
+            let replies = allVis(sel.assistant_message);
+            let hiddenReplies = replies.length > 0 ? [] : all(sel.assistant_message);
+            const isElement = (node) => !!node && typeof node === 'object' && node.nodeType === 1;
+            const pickLast = (list) => (list.length > 0 ? list[list.length - 1] : null);
+            const visibleLast = pickLast(replies);
+            const hiddenLast = isElement(visibleLast) ? null : pickLast(hiddenReplies);
+            const lastNode = isElement(visibleLast) ? visibleLast : hiddenLast;
+            const lastText = isElement(lastNode) ? (lastNode.innerText || lastNode.textContent || '') : '';
             const trimmedText = lastText.trim();
-            let uiMode = null;
-            for (const q of sel.mode_button || []) {{
-                for (const b of document.querySelectorAll(q)) {{
-                    if (!isVis(b) || b.closest('bard-sidenav,side-navigation-content')) continue;
-                    const t = (b.innerText || '').trim().toLowerCase();
-                    if (t !== 'chat' && t !== 'task') continue;
-                    const pressed = b.getAttribute('aria-pressed') === 'true'
-                        || !!(b.parentElement && (b.parentElement.className || '').toString().includes('selected'));
-                    if (pressed) {{ uiMode = t; break; }}
-                }}
-                if (uiMode) break;
-            }}
+            const replyCount = Math.max(
+                replies.filter(isElement).length,
+                hiddenReplies.filter(isElement).length,
+            );
+            const modeControls = findModeControls(sel.mode_button, input);
+            const activeMode = modeControls.find(control => control.active
+                && (control.sameInputRegion || control.sameMain || control.fallbackPair));
+            const uiMode = activeMode ? activeMode.mode : null;
             let webModel = null;
             const picker = firstVis(sel.model_picker);
             if (picker) {{
@@ -363,10 +406,11 @@ async fn probe_page_inner(
                 rate_limited: rateLimited,
                 retry_after_sec: rateLimited && retryAfter > 0 ? Math.min(86400, retryAfter) : null,
                 input_ready: !!input,
+                input_empty: !input || (input.innerText || '').trim().length === 0,
                 send_enabled: sendEnabled,
                 generating: !!stopBtn,
                 approval_card_visible: approvalVisible,
-                reply_count: replies.length,
+                reply_count: replyCount,
                 last_reply_len: trimmedText.length,
                 last_reply_fingerprint: replyFingerprint(lastText),
                 last_reply_preview: trimmedText.slice(-240),
@@ -426,7 +470,7 @@ pub async fn send_prompt(
     mention: Option<&str>,
     text: &str,
 ) -> Result<(), DomError> {
-    send_prompt_with_attempts(cdp, selectors, mention, text, 2).await
+    submit_once(cdp, selectors, mention, text).await
 }
 
 pub(crate) async fn send_follow_up(
@@ -434,40 +478,123 @@ pub(crate) async fn send_follow_up(
     selectors: &DomSelectors,
     text: &str,
 ) -> Result<(), DomError> {
-    send_prompt_with_attempts(cdp, selectors, None, text, 1).await
+    submit_once(cdp, selectors, None, text).await
 }
 
-async fn send_prompt_with_attempts(
+async fn submit_once(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     mention: Option<&str>,
     text: &str,
-    attempts: usize,
 ) -> Result<(), DomError> {
-    probe_unblocked_page(cdp, selectors).await?;
+    let before = prepare_prompt(cdp, selectors, mention, text).await?;
+    submit_prepared_prompt(cdp, selectors, &before).await
+}
+
+pub(crate) async fn prepare_prompt(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    mention: Option<&str>,
+    text: &str,
+) -> Result<PageProbe, DomError> {
+    let before = probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
+    // Gemini Web restores unsent input as a draft in new chats, so a leftover mention or prompt
+    // from an earlier aborted attempt would be sent in front of the new trigger. Clear the
+    // editor before every dispatch, with or without a mention. `input_empty` comes from the
+    // probe above, so the common case costs no extra CDP round trip.
+    if !before.input_empty {
+        clear_input(cdp, selectors).await?;
+    }
 
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
         let app_name = app_name.trim().trim_start_matches('@');
+        if app_name.is_empty() {
+            return Err(DomError::MentionNotSelected(format_mention_failure(
+                app_name,
+                "invalid_app_name",
+                &[],
+            )));
+        }
+        collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text("@").await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text(app_name).await?;
 
         let mut clicked = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut menu_seen = false;
+        let mut last_candidates: Vec<String> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if click_mention_option(cdp, selectors, app_name).await? {
-                clicked = true;
-                break;
+            match find_mention_option(cdp, selectors, app_name, false).await? {
+                MentionOptionLookup::MockConfirmed => {
+                    clicked = true;
+                    break;
+                }
+                MentionOptionLookup::Found { point, candidates } => {
+                    menu_seen = true;
+                    if !candidates.is_empty() {
+                        last_candidates = candidates;
+                    }
+                    if let Some((x, y)) = point {
+                        cdp.mouse_click(x, y).await?;
+                    } else {
+                        let _ = find_mention_option(cdp, selectors, app_name, true).await?;
+                    }
+                    clicked = true;
+                    break;
+                }
+                MentionOptionLookup::NotFound {
+                    menu_visible,
+                    candidates,
+                } => {
+                    if menu_visible {
+                        menu_seen = true;
+                    }
+                    if !candidates.is_empty() {
+                        last_candidates = candidates;
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         if !clicked {
-            // Never press Enter here: submitting an incomplete @mention sends a stray chat turn.
-            cdp.press_key("Escape", "Escape", 27).await?;
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+            let _ = clear_input(cdp, selectors).await;
+            let stage = if menu_seen {
+                "option_not_clicked"
+            } else {
+                "menu_not_found"
+            };
+            return Err(DomError::MentionNotSelected(format_mention_failure(
+                app_name,
+                stage,
+                &last_candidates,
+            )));
+        }
+        let confirm_start = tokio::time::Instant::now();
+        let deadline = confirm_start + Duration::from_millis(2500);
+        let mut tried_dom_fallback = false;
+        while !mention_selected(cdp, selectors, app_name).await? {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                let _ = clear_input(cdp, selectors).await;
+                return Err(DomError::MentionNotSelected(format_mention_failure(
+                    app_name,
+                    "chip_not_confirmed",
+                    &last_candidates,
+                )));
+            }
+            if !tried_dom_fallback && confirm_start.elapsed() >= Duration::from_millis(700) {
+                tried_dom_fallback = true;
+                let _ = find_mention_option(cdp, selectors, app_name, true).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+        collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text(" ").await?;
     }
 
@@ -481,82 +608,35 @@ async fn send_prompt_with_attempts(
         cdp.insert_text(&text[start..end]).await?;
         start = end;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let mut last_clicked_send = false;
-    for attempt in 0..attempts {
-        probe_unblocked_page(cdp, selectors).await?;
-        if attempt > 0 && last_clicked_send {
-            // If clicking a matched send button failed to submit on the previous attempt
-            // (e.g. an extension button matched or Angular ignored the synthetic click),
-            // retry with Enter directly instead of repeating the same click.
-            cdp.press_key("Enter", "Enter", 13).await?;
-            last_clicked_send = false;
-        } else {
-            let clicked = click_send_button(cdp, selectors).await?;
-            last_clicked_send = clicked;
-            if !clicked {
-                cdp.press_key("Enter", "Enter", 13).await?;
-            }
-        }
-        // Poll up to 6s for either Quill clearing the input or Stop button appearing.
-        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while tokio::time::Instant::now() < confirm_deadline {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            // A lost observation leaves the first submit ambiguous. Propagate it
-            // before the normal no-acknowledgement retry can submit again.
-            if probe_unblocked_page(cdp, selectors).await?.generating
-                || input_is_empty(cdp, selectors).await?
-            {
-                return Ok(());
-            }
-        }
-        if attempt + 1 < attempts {
-            focus_input(cdp, selectors).await?;
-        }
+    let probe = probe_unblocked_page(cdp, selectors).await?;
+    if probe.send_enabled && probe.input_ready && !probe.generating {
+        return Ok(probe);
     }
-    let diag = collect_send_diagnostics(cdp, selectors).await;
-    Err(DomError::SendFailed(diag))
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    probe_unblocked_page(cdp, selectors).await
 }
 
-async fn collect_send_diagnostics(cdp: &CdpClient, selectors: &DomSelectors) -> String {
-    let input_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
-    let send_json = serde_json::to_string(&selectors.send_button).unwrap_or_else(|_| "[]".into());
-    let script = format!(
-        r#"(() => {{
-            {VISIBILITY_HELPER}
-            let inputLen = -1;
-            for (const q of {input_json}) {{
-                for (const el of document.querySelectorAll(q)) {{
-                    if (isVis(el)) {{
-                        inputLen = (el.innerText || '').trim().length;
-                        break;
-                    }}
-                }}
-                if (inputLen >= 0) break;
-            }}
-            const btns = [];
-            for (const q of {send_json}) {{
-                for (const btn of document.querySelectorAll(q)) {{
-                    if (!isVis(btn)) continue;
-                    const label = (btn.getAttribute('aria-label') || btn.innerText || '').trim().slice(0, 32);
-                    const disabled = !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
-                    btns.push(label + (disabled ? ':disabled' : ':enabled'));
-                    if (btns.length >= 3) break;
-                }}
-                if (btns.length >= 3) break;
-            }}
-            return `input_len=${{inputLen}}, send_btns=[${{btns.join('; ')}}], visibility=${{document.visibilityState || 'unknown'}}, url=${{location.href || ''}}`;
-        }})()"#
-    );
-    match cdp.eval_json(&script).await {
-        Ok(val) => val
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("diagnostics_unavailable")
-            .to_owned(),
-        Err(_) => "diagnostics_unavailable".to_owned(),
+pub(crate) async fn submit_prepared_prompt(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    before: &PageProbe,
+) -> Result<(), DomError> {
+    if !click_send_button(cdp, selectors).await? {
+        cdp.press_key("Enter", "Enter", 13).await?;
     }
+    // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
+    let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < confirm_deadline {
+        let after = probe_unblocked_page(cdp, selectors).await?;
+        if after.generating
+            || after.reply_count > before.reply_count
+            || input_is_empty(cdp, selectors).await?
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(DomError::SendFailed)
 }
 
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
@@ -580,24 +660,199 @@ async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), Do
     }
 }
 
-async fn click_mention_option(
+async fn clear_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{
+                        el.focus();
+                        el.click();
+                        if (typeof document.execCommand === 'function') {{
+                            document.execCommand('selectAll', false, null);
+                            document.execCommand('delete', false, null);
+                        }}
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    let _ = cdp.eval_json(&script).await?;
+    if !input_is_empty(cdp, selectors).await? {
+        let select_all_modifiers = if cfg!(target_os = "macos") { 4 } else { 2 };
+        let ctrl_a_down = serde_json::json!({
+            "type": "rawKeyDown",
+            "modifiers": select_all_modifiers,
+            "key": "a",
+            "code": "KeyA",
+            "windowsVirtualKeyCode": 65,
+            "nativeVirtualKeyCode": 65,
+        });
+        let ctrl_a_up = serde_json::json!({
+            "type": "keyUp",
+            "modifiers": select_all_modifiers,
+            "key": "a",
+            "code": "KeyA",
+            "windowsVirtualKeyCode": 65,
+            "nativeVirtualKeyCode": 65,
+        });
+        let _ = cdp
+            .call(
+                "Input.dispatchKeyEvent",
+                ctrl_a_down,
+                Duration::from_secs(3),
+            )
+            .await;
+        let _ = cdp
+            .call("Input.dispatchKeyEvent", ctrl_a_up, Duration::from_secs(3))
+            .await;
+        let _ = cdp.press_key("Backspace", "Backspace", 8).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+async fn collapse_caret_to_end(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{
+                        el.focus();
+                        const sel = window.getSelection && window.getSelection();
+                        if (sel && document.createRange) {{
+                            const range = document.createRange();
+                            range.selectNodeContents(el);
+                            range.collapse(false);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }}
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    let _ = cdp.eval_json(&script).await?;
+    Ok(())
+}
+
+enum MentionOptionLookup {
+    MockConfirmed,
+    Found {
+        point: Option<(f64, f64)>,
+        candidates: Vec<String>,
+    },
+    NotFound {
+        menu_visible: bool,
+        candidates: Vec<String>,
+    },
+}
+
+fn sanitize_candidate_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}') && !c.is_control())
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(60).collect()
+}
+
+fn format_mention_failure(app_name: &str, stage: &str, candidates: &[String]) -> String {
+    let sanitized: Vec<String> = candidates
+        .iter()
+        .map(|c| sanitize_candidate_label(c))
+        .filter(|c| !c.is_empty())
+        .take(5)
+        .collect();
+    if sanitized.is_empty() {
+        format!("{app_name} (stage={stage})")
+    } else {
+        format!(
+            "{app_name} (stage={stage}, candidates=[{}])",
+            sanitized.join(", ")
+        )
+    }
+}
+
+async fn find_mention_option(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    app_name: &str,
+    dom_click: bool,
+) -> Result<MentionOptionLookup, DomError> {
+    let sel_json = serde_json::to_string(&selectors.mention_option).unwrap_or_else(|_| "[]".into());
+    let target_json =
+        serde_json::to_string(&app_name.to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let helpers = mention_probe_helpers();
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {helpers}
+            return findMentionOption({sel_json}, {target_json}, {click_flag});
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    if let Some(flag) = val.as_bool() {
+        return Ok(if flag {
+            MentionOptionLookup::MockConfirmed
+        } else {
+            MentionOptionLookup::NotFound {
+                menu_visible: false,
+                candidates: Vec::new(),
+            }
+        });
+    }
+    let candidates: Vec<String> = val
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(sanitize_candidate_label))
+                .filter(|s| !s.is_empty())
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+    if val.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Ok(MentionOptionLookup::Found {
+            point: extract_point(&val),
+            candidates,
+        });
+    }
+    let menu_visible = val
+        .get("menuVisible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(MentionOptionLookup::NotFound {
+        menu_visible,
+        candidates,
+    })
+}
+
+async fn mention_selected(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     app_name: &str,
 ) -> Result<bool, DomError> {
-    let sel_json = serde_json::to_string(&selectors.mention_option).unwrap_or_else(|_| "[]".into());
-    let target_json =
-        serde_json::to_string(&app_name.to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let inputs = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let chips = serde_json::to_string(&selectors.mention_chip).unwrap_or_else(|_| "[]".into());
+    let target = serde_json::to_string(&app_name.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let helpers = mention_probe_helpers();
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
-            const target = {target_json};
-            for (const q of {sel_json}) {{
-                const items = Array.from(document.querySelectorAll(q)).filter(isVis);
-                const match = items.find(el => (el.innerText || '').toLowerCase().includes(target));
-                if (match) {{ match.click(); return true; }}
-            }}
-            return false;
+            {helpers}
+            const chips={chips};
+            return isMentionChipSelected({inputs}, chips, {target});
         }})()"#
     );
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
@@ -686,18 +941,17 @@ async fn locate_mode_button_point(
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {PROBE_HELPERS}
             const target = {target_json};
-            for (const q of {sel_json}) {{
-                for (const b of document.querySelectorAll(q)) {{
-                    if (!isVis(b) || b.closest('bard-sidenav,side-navigation-content')) continue;
-                    if ((b.innerText || '').trim().toLowerCase() === target) {{
-                        const r = b.getBoundingClientRect();
-                        if ({click_flag}) b.click();
-                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
-                    }}
-                }}
-            }}
-            return null;
+            const input = document.querySelector('div[role="textbox"][contenteditable="true"],rich-textarea [contenteditable="true"],div.ql-editor[contenteditable="true"]');
+            const candidate = findModeControls({sel_json}, input).find(control => control.mode === target
+                && (control.sameInputRegion || control.sameMain || control.fallbackPair));
+            if (!candidate) return null;
+            const b = candidate.el;
+            if (typeof b.scrollIntoView === 'function') b.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const r = b.getBoundingClientRect();
+            if ({click_flag}) b.click();
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
         }})()"#
     );
     let val = cdp.eval_json(&script).await?;
@@ -1561,6 +1815,98 @@ attachment_preview = [".my-preview"]
         assert_eq!(
             pick_selectable_candidates(&candidates, &options),
             vec!["Neon", "Hydrogen"]
+        );
+    }
+
+    #[test]
+    fn selectors_toml_supports_mention_chip_defaults_legacy_and_custom() {
+        let defaults = DomSelectors::default();
+        assert!(
+            defaults
+                .mention_option
+                .iter()
+                .any(|s| s == ".at-mentions-v2-item")
+        );
+        assert!(
+            defaults
+                .mention_option
+                .iter()
+                .any(|s| s == ".cdk-overlay-container [role=\"menuitem\"]")
+        );
+        assert!(
+            defaults
+                .mention_chip
+                .iter()
+                .any(|s| s == "[data-at-mention-chip=\"true\"]")
+        );
+        assert!(
+            defaults
+                .mention_chip
+                .iter()
+                .any(|s| s == "[data-chip-raw-text]")
+        );
+        assert!(
+            defaults
+                .mention_chip
+                .iter()
+                .any(|s| s == ".inline-chip-pill")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy_mention.toml");
+        fs::write(&legacy, "mention_option = ['.legacy-opt']\n").unwrap();
+        let parsed_legacy = DomSelectors::load_optional(Some(&legacy)).unwrap();
+        assert_eq!(parsed_legacy.mention_option, vec![".legacy-opt"]);
+        assert_eq!(parsed_legacy.mention_chip, defaults.mention_chip);
+
+        let custom = dir.path().join("custom_mention.toml");
+        fs::write(
+            &custom,
+            "mention_chip = ['[data-custom-chip]', '.custom-pill']\n",
+        )
+        .unwrap();
+        let parsed_custom = DomSelectors::load_optional(Some(&custom)).unwrap();
+        assert_eq!(
+            parsed_custom.mention_chip,
+            vec!["[data-custom-chip]", ".custom-pill"]
+        );
+    }
+
+    #[test]
+    fn mention_failure_diagnostic_preserves_prefix_and_sanitizes_candidates() {
+        let long_label = format!("  \u{FEFF}Connector\t\n{}\u{0007}  ", "X".repeat(80));
+        let candidates = vec![
+            "MY".into(),
+            long_label,
+            "Drive".into(),
+            "Gmail".into(),
+            "Calendar".into(),
+            "IgnoredSixth".into(),
+        ];
+        let err = DomError::MentionNotSelected(format_mention_failure(
+            "Gemlatch",
+            "option_not_clicked",
+            &candidates,
+        ));
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("Gemini Web could not confirm selection of @Gemlatch"),
+            "{msg}"
+        );
+        assert!(msg.contains("stage=option_not_clicked"), "{msg}");
+        assert!(msg.contains("MY"), "{msg}");
+        assert!(msg.contains("Calendar"), "{msg}");
+        assert!(!msg.contains("IgnoredSixth"), "{msg}");
+        assert!(!msg.contains('\u{FEFF}'), "{msg}");
+        assert!(!msg.contains('\u{0007}'), "{msg}");
+        let second = sanitize_candidate_label(&candidates[1]);
+        assert_eq!(second.chars().count(), 60);
+
+        let empty_err =
+            DomError::MentionNotSelected(format_mention_failure("MY", "menu_not_found", &[]));
+        assert_eq!(
+            empty_err.to_string(),
+            "Gemini Web could not confirm selection of @MY (stage=menu_not_found)"
         );
     }
 }

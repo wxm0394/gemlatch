@@ -5,10 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, StatusCode, header::HOST, uri::Authority};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gemlatch::local_request::VerifiedLocalRequest;
 use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 
@@ -118,7 +119,7 @@ pub(super) struct McpAuthState {
 async fn authenticate_mcp_with_limit(
     key: &SecretKey,
     max_body_bytes: usize,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let candidate = request.uri().path().strip_prefix("/mcp/").unwrap_or("");
@@ -129,6 +130,14 @@ async fn authenticate_mcp_with_limit(
         && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
     {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    let verified_local = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+        && local_headers(request.headers());
+    if verified_local {
+        request.extensions_mut().insert(VerifiedLocalRequest);
     }
     if matches!(
         *request.method(),
@@ -162,28 +171,7 @@ pub(super) async fn authenticate_mcp(
 }
 
 pub(super) fn local_headers(headers: &HeaderMap) -> bool {
-    // Presence is enough to reject, even when a header's value is empty.
-    if [
-        "cf-connecting-ip",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-real-ip",
-        "true-client-ip",
-        "via",
-        "forwarded",
-        "origin",
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
-    {
-        return false;
-    }
-    // Also reject a public tunnel Host unless its proxy rewrites it locally.
-    headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| matches!(authority.host(), "127.0.0.1" | "localhost"))
+    gemlatch::local_request::local_headers(headers)
 }
 
 pub(super) async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode> {
