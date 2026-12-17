@@ -75,8 +75,8 @@ async fn shell_exec_disabled_by_default_returns_error_without_executing() {
                 subpath: None,
                 shell: None,
                 timeout_ms: Some(1_000),
-                    compact: None,
-                },
+                compact: None,
+            },
             CancellationToken::new(),
         )
         .await;

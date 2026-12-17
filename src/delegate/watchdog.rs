@@ -1811,7 +1811,7 @@ async fn watchdog_loop(
                         }
                         if let Ok(Ok(check)) = tokio::time::timeout(
                             Duration::from_secs(3),
-                            probe_page(&page.cdp, page.selectors),
+                            crate::gemini_dom::probe_page(&page.cdp, page.selectors),
                         )
                         .await
                         {

@@ -636,7 +636,11 @@ pub async fn run_workspace_writes(port: u16, paused: bool) -> i32 {
             0
         }
         Err(err) => {
-            let cmd = if paused { "pause-writes" } else { "resume-writes" };
+            let cmd = if paused {
+                "pause-writes"
+            } else {
+                "resume-writes"
+            };
             eprintln!("gemlatch workspace {cmd}: {err}");
             1
         }

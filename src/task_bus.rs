@@ -1547,41 +1547,45 @@ impl TaskBus {
     }
 
     fn reap_stale_locked(&self, guard: &mut BusState, stale_sec: u64) -> Vec<String> {
-        if stale_sec == 0 || guard.heartbeat.in_flight_calls > 0 {
+        if stale_sec == 0 {
             return Vec::new();
         }
-        let heartbeat_ts = guard
-            .heartbeat
-            .last_activity_at
-            .as_deref()
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.with_timezone(&Utc));
         let now_utc = Utc::now();
         let timestamp = now();
         let mut reaped = Vec::new();
-        for task in guard.data.tasks.iter_mut() {
+        let BusState {
+            data,
+            heartbeats,
+            seq,
+            ..
+        } = &mut *guard;
+        for task in data.tasks.iter_mut() {
             if task.status.is_terminal() {
                 continue;
             }
-            let Some(task_ts) = chrono::DateTime::parse_from_rfc3339(&task.updated_at)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc))
-            else {
+            let hb = heartbeats.get(&task.task_id);
+            if hb.is_some_and(|h| h.in_flight_calls > 0) {
+                continue;
+            }
+            let heartbeat_ts = hb
+                .and_then(|h| h.last_activity_at.as_deref())
+                .and_then(|ts| crate::clock::DateTime::parse_from_rfc3339(ts).ok());
+            let Ok(task_ts) = crate::clock::DateTime::parse_from_rfc3339(&task.updated_at) else {
                 continue;
             };
             let latest_ts = match heartbeat_ts {
-                Some(hb) if hb > task_ts => hb,
+                Some(hb_ts) if hb_ts > task_ts => hb_ts,
                 _ => task_ts,
             };
-            let idle_secs = now_utc.signed_duration_since(latest_ts).num_seconds();
+            let idle_secs = now_utc.signed_duration_since(latest_ts).num_milliseconds() / 1000;
             if idle_secs < stale_sec as i64 {
                 continue;
             }
-            guard.seq = guard.seq.saturating_add(1);
+            *seq = seq.saturating_add(1);
             task.status = TaskStatus::TimedOut;
             task.updated_at = timestamp.clone();
             task.completed_at = Some(timestamp.clone());
-            task.seq = guard.seq;
+            task.seq = *seq;
             eprintln!(
                 "[GemLatch] Auto-reaped stale zombie task {} (idle {idle_secs}s >= {stale_sec}s, in_flight_calls=0)",
                 task.task_id
@@ -1589,8 +1593,8 @@ impl TaskBus {
             reaped.push(task.task_id.clone());
         }
         if !reaped.is_empty() {
-            let _ = self.persist(&mut guard.data);
-            self.notify_tx.send_replace(guard.seq);
+            let _ = self.persist(data);
+            self.notify_tx.send_replace(*seq);
         }
         reaped
     }
