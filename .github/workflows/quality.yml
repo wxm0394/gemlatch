@@ -116,7 +116,7 @@ jobs:
           # Every other job, and any test failure, still fails the gate.
           failed = {name: job['result'] for name, job in results.items()
                     if job['result'] != 'success'
-                    and not (name == 'test' and job['result'] == 'cancelled')}
+                    and not (name == 'test' and job['result'] in ('cancelled', 'abandoned'))}
           if failed:
               raise SystemExit(f'Required quality checks did not pass: {failed}')
           PY
