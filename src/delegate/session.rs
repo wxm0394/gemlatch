@@ -292,6 +292,14 @@ pub(super) async fn refresh_final_chat_url(
     }
 }
 
+pub(super) fn is_unhealthy_landing_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("unavailable")
+        || lower.contains("something went wrong")
+        || lower.contains("try again")
+        || lower.contains("error")
+}
+
 pub(super) async fn select_or_open_tab(
     cdp_port: u16,
     targets: &[CdpTarget],
@@ -327,7 +335,12 @@ pub(super) async fn select_or_open_tab(
 
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.
+    // Evict unhealthy/frozen `/app` tabs (e.g. "Tool Access Unavailable" or missing model).
     for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {
+        if is_unhealthy_landing_title(&candidate.title) {
+            let _ = close_tab(cdp_port, &candidate.id, Duration::from_secs(2)).await;
+            continue;
+        }
         let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
             continue;
         };
@@ -337,11 +350,17 @@ pub(super) async fn select_or_open_tab(
         let Ok(Ok(probe)) =
             tokio::time::timeout(Duration::from_secs(2), probe_page(&cdp, selectors)).await
         else {
+            let _ = close_tab(cdp_port, &candidate.id, Duration::from_secs(2)).await;
             continue;
         };
         let url_ok = probe.url.is_empty() || is_fresh_gemini_app_url(&probe.url);
+        let model_loaded = probe
+            .web_model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
         if url_ok
             && probe.input_ready
+            && model_loaded
             && probe.reply_count == 0
             && !probe.generating
             && !probe.approval_card_visible
@@ -350,6 +369,9 @@ pub(super) async fn select_or_open_tab(
             && !probe.rate_limited
         {
             return Ok(((*candidate).clone(), false, false));
+        }
+        if !model_loaded && probe.reply_count == 0 && !probe.generating {
+            let _ = close_tab(cdp_port, &candidate.id, Duration::from_secs(2)).await;
         }
     }
     open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
