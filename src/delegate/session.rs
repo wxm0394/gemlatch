@@ -383,7 +383,6 @@ async fn idle_tab_input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> b
         .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn is_unhealthy_landing_title(title: &str) -> bool {
     let lower = title.to_ascii_lowercase();
     lower.contains("unavailable")
@@ -392,6 +391,7 @@ pub(super) fn is_unhealthy_landing_title(title: &str) -> bool {
         || lower.contains("error")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn select_or_open_leased_tab(
     cdp_port: u16,
     targets: &[CdpTarget],

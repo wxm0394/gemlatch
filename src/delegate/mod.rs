@@ -759,34 +759,46 @@ async fn execute_with_model_failover(
     if opts.web_model_candidates.len() <= 1 || opts.continue_chat || opts.tab_url.is_some() {
         return Box::pin(execute_delegate_internal(opts)).await;
     }
-    let candidates = opts.web_model_candidates.clone();
+    let mut remaining = opts.web_model_candidates.clone();
+    let total = remaining.len();
+    let mut attempt = 0usize;
     let mut last_report: Option<DelegateReport> = None;
-    for (idx, model) in candidates.iter().enumerate() {
+    while !remaining.is_empty() {
+        attempt += 1;
         let mut attempt_opts = opts.clone();
-        attempt_opts.web_model_candidates = vec![model.clone()];
-        attempt_opts.task_reasoning = None;
-        if idx > 0 {
+        attempt_opts.web_model_candidates = remaining.clone();
+        if attempt > 1 {
+            attempt_opts.task_reasoning = None;
             eprintln!(
-                "[GemLatch] Model failover ({}/{}): retrying with web model '{model}'...",
-                idx + 1,
-                candidates.len()
+                "[GemLatch] Model failover ({attempt}/{total}): retrying with candidates {:?}...",
+                remaining
             );
         }
         match Box::pin(execute_delegate_internal(attempt_opts)).await {
             Ok(report) => {
-                if idx + 1 < candidates.len() && should_failover_report(&report) {
+                if remaining.len() > 1 && should_failover_report(&report) {
+                    let failed = report
+                        .web_model
+                        .clone()
+                        .unwrap_or_else(|| remaining[0].clone());
+                    let prev_len = remaining.len();
+                    remaining.retain(|m| !m.eq_ignore_ascii_case(&failed));
+                    if remaining.len() == prev_len {
+                        remaining.remove(0);
+                    }
                     last_report = Some(report);
                     continue;
                 }
                 return Ok(report);
             }
             Err(err) => {
-                if idx + 1 < candidates.len()
+                if remaining.len() > 1
                     && matches!(
                         err.kind,
                         DelegateErrorKind::RateLimited | DelegateErrorKind::GateMismatch
                     )
                 {
+                    remaining.remove(0);
                     continue;
                 }
                 if let Some(prev) = last_report {
