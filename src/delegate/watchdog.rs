@@ -1990,6 +1990,10 @@ mod tests {
 
     #[test]
     fn unhealthy_landing_title_and_unclaimed_timeout_helpers() {
+        use super::{
+            DEFAULT_UNCLAIMED_TAB_SEC, UNRESPONSIVE_TAB_MARKER, is_unresponsive_tab_timeout,
+            parse_unclaimed_tab_sec,
+        };
         assert!(super::super::session::is_unhealthy_landing_title(
             "Tool Access Unavailable - Google Gemini"
         ));
