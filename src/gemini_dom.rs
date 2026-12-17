@@ -616,6 +616,15 @@ pub(crate) async fn prepare_prompt(
     probe_unblocked_page(cdp, selectors).await
 }
 
+fn send_confirm_timeout() -> Duration {
+    let secs = std::env::var("GEMLATCH_SEND_CONFIRM_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(3, 60))
+        .unwrap_or(20);
+    Duration::from_secs(secs)
+}
+
 pub(crate) async fn submit_prepared_prompt(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -629,20 +638,28 @@ pub(crate) async fn submit_prepared_prompt(
         enter_fallback_used = true;
     }
     // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
-    // On freshly opened Swarm tabs still finishing hydration, retry once with focus + Enter at
-    // 1.5s (without clicking the send button a second time) before timing out after 10s.
+    // Cold `/app?hl=en` tabs over high-latency links can take >10s before clearing the editor
+    // or navigating to `/app/<id>`, so wait up to 20s (configurable) and only fall back to
+    // focus + Enter after 4s if the send button is still enabled.
     let started = tokio::time::Instant::now();
-    let confirm_deadline = started + Duration::from_secs(10);
+    let confirm_deadline = started + send_confirm_timeout();
     let mut last_probe: Option<PageProbe> = None;
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
+        let url_transitioned = !after.url.is_empty()
+            && after.url != before.url
+            && crate::delegate::is_specific_gemini_chat_url(&after.url);
         if after.generating
             || after.reply_count > before.reply_count
+            || url_transitioned
             || input_is_empty(cdp, selectors).await?
         {
             return Ok(());
         }
-        if !enter_fallback_used && started.elapsed() >= Duration::from_millis(1500) {
+        if !enter_fallback_used
+            && after.send_enabled
+            && started.elapsed() >= Duration::from_millis(4000)
+        {
             enter_fallback_used = true;
             let _ = cdp.bring_to_front().await;
             let _ = focus_input(cdp, selectors).await;
