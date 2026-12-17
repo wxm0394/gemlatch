@@ -20,8 +20,8 @@ pub enum DomError {
     InputNotFound,
     #[error("Gemini Web could not confirm selection of @{0}")]
     MentionNotSelected(String),
-    #[error("Gemini Web submission is unconfirmed. Check the conversation before retrying.")]
-    SendFailed,
+    #[error("Gemini Web submission is unconfirmed. Check the conversation before retrying.{0}")]
+    SendFailed(String),
     #[error("Gemini Web is showing an Allow/Deny approval card.")]
     ApprovalRequired {
         url: String,
@@ -621,11 +621,18 @@ pub(crate) async fn submit_prepared_prompt(
     selectors: &DomSelectors,
     before: &PageProbe,
 ) -> Result<(), DomError> {
-    if !click_send_button(cdp, selectors).await? {
+    let clicked = click_send_button(cdp, selectors).await?;
+    let mut enter_fallback_used = false;
+    if !clicked {
         cdp.press_key("Enter", "Enter", 13).await?;
+        enter_fallback_used = true;
     }
     // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
-    let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    // On freshly opened tabs, `.click()` can return true without triggering Angular's submit
+    // handler; if the prompt is still sitting in the editor after 1.5s, re-focus and press Enter.
+    let started = tokio::time::Instant::now();
+    let confirm_deadline = started + Duration::from_secs(6);
+    let mut last_probe: Option<PageProbe> = None;
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
         if after.generating
@@ -634,9 +641,31 @@ pub(crate) async fn submit_prepared_prompt(
         {
             return Ok(());
         }
+        if !enter_fallback_used && started.elapsed() >= Duration::from_millis(1500) {
+            enter_fallback_used = true;
+            let _ = cdp.bring_to_front().await;
+            let _ = focus_input(cdp, selectors).await;
+            let _ = collapse_caret_to_end(cdp, selectors).await;
+            let _ = cdp.press_key("Enter", "Enter", 13).await;
+        }
+        last_probe = Some(after);
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    Err(DomError::SendFailed)
+    let diag = match last_probe {
+        Some(after) => format!(
+            " (clicked={clicked}, enter_fallback={enter_fallback_used}, url={}, ready_state={}, input_ready={}, input_empty={}, send_enabled={}, generating={}, replies={}->{})",
+            after.url,
+            after.ready_state,
+            after.input_ready,
+            after.input_empty,
+            after.send_enabled,
+            after.generating,
+            before.reply_count,
+            after.reply_count
+        ),
+        None => format!(" (clicked={clicked}, enter_fallback={enter_fallback_used})"),
+    };
+    Err(DomError::SendFailed(diag))
 }
 
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {

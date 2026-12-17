@@ -398,6 +398,58 @@ pub struct CdpProbeResult {
     pub hint: Option<String>,
 }
 
+fn gemini_url_path(url: &str) -> Option<&str> {
+    if !session::is_gemini_host_url(url) {
+        return None;
+    }
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let path_and_query = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[idx..],
+        None => "",
+    };
+    Some(path_and_query.split(['?', '#']).next().unwrap_or(""))
+}
+
+fn is_gemini_app_tab_url(url: &str) -> bool {
+    let Some(path) = gemini_url_path(url) else {
+        return false;
+    };
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(segments.as_slice(), ["app", ..] | ["u", _, "app", ..])
+}
+
+fn is_non_usage_gemini_url(url: &str) -> bool {
+    let Some(path) = gemini_url_path(url) else {
+        return false;
+    };
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    !matches!(segments.as_slice(), ["usage", ..] | ["u", _, "usage", ..])
+}
+
+pub(super) fn select_doctor_gemini_tab<'a>(
+    page_targets: &[&'a CdpTarget],
+) -> Option<&'a CdpTarget> {
+    page_targets
+        .iter()
+        .copied()
+        .find(|t| is_gemini_app_tab_url(&t.url))
+        .or_else(|| {
+            page_targets
+                .iter()
+                .copied()
+                .find(|t| is_non_usage_gemini_url(&t.url))
+        })
+        .or_else(|| {
+            page_targets
+                .iter()
+                .copied()
+                .find(|t| session::is_gemini_host_url(&t.url))
+        })
+}
+
 pub async fn probe_cdp_status(
     cdp_port: u16,
     selectors_path: Option<&Path>,
@@ -422,10 +474,7 @@ pub async fn probe_cdp_status(
     };
     let page_targets: Vec<&CdpTarget> =
         targets.iter().filter(|t| t.target_type == "page").collect();
-    let gemini_tab = page_targets
-        .iter()
-        .find(|t| t.url.contains("gemini.google.com"))
-        .copied();
+    let gemini_tab = select_doctor_gemini_tab(&page_targets);
     let mut probe_result: Option<PageProbe> = None;
     let mut probe_error: Option<String> = None;
     if let Some(tab) = gemini_tab
