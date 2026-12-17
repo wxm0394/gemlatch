@@ -163,10 +163,12 @@ pub(super) fn store_cached_report(workspace_root: &Path, key: &str, report: &Del
 
 /// Cross-process lockfile serializing the short preflight window (`POST /local/workspace` +
 /// `POST /local/tasks`) across concurrent multi-repo CLI invocations sharing one gateway port.
+#[allow(dead_code)]
 pub(super) struct PreflightLock {
     path: PathBuf,
 }
 
+#[allow(dead_code)]
 impl PreflightLock {
     pub(super) async fn acquire(port: u16, timeout: Duration) -> Option<Self> {
         let path = std::env::temp_dir().join(format!("gemlatch-preflight-{port}.lock"));
@@ -208,7 +210,7 @@ impl Drop for PreflightLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegate::{DEFAULT_WAIT_IF_BUSY_SEC, EXIT_COMPLETED, OutputFormat};
+    use crate::delegate::{EXIT_COMPLETED, OutputFormat};
 
     fn sample_opts(prompt: &str) -> DelegateOptions {
         DelegateOptions {
@@ -228,10 +230,12 @@ mod tests {
             cdp_port: 9222,
             mention: None,
             ui_mode: None,
+            model_source: None,
+            task_reasoning: None,
             web_model_candidates: vec![],
             continue_chat: false,
+            tab_url: None,
             force: false,
-            wait_if_busy_sec: DEFAULT_WAIT_IF_BUSY_SEC,
             timeout_sec: 120,
             wait_for_approval: false,
             approval_timeout_sec: 180,
@@ -255,6 +259,12 @@ mod tests {
             managed: None,
             detach: false,
             lease_owner: None,
+            allow_concurrent: false,
+            require_task_id: false,
+            base_head: None,
+            launch_stagger_ms: 0,
+            cancel_token: None,
+            dispatch_paused: None,
         }
     }
 

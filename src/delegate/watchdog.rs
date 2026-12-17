@@ -336,6 +336,28 @@ async fn handle_dispatch_error(opts: &DelegateOptions, task_id: &str, blocking: 
     }
 }
 
+async fn wait_cancel_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 fn paused_before_send() -> DelegateError {
     DelegateError::new(
         DelegateErrorKind::WorkspaceConflict,
@@ -1694,7 +1716,7 @@ async fn watchdog_loop(
             if let Some(ct) = page.opts.cancel_token.as_ref() {
                 ct.cancelled().await;
             } else {
-                let _ = tokio::signal::ctrl_c().await;
+                wait_cancel_signal().await;
             }
         };
         let round = tokio::select! {
@@ -1758,6 +1780,57 @@ async fn watchdog_loop(
                     page.web_meta.web_model = probe.web_model.clone();
                 }
                 page.observe_chat_url(&probe.url, session, last_saved_url);
+                if matches!(block, HumanBlock::ApprovalCard) && page.opts.wait_for_approval {
+                    let wait_sec = page.opts.approval_timeout_sec.max(5);
+                    eprintln!(
+                        "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Waiting up to {wait_sec}s for manual click (--wait-for-approval)..."
+                    );
+                    notify_approval_required();
+                    let approval_deadline = Instant::now() + Duration::from_secs(wait_sec);
+                    let mut cleared = false;
+                    while Instant::now() < approval_deadline {
+                        let sig_fut = async {
+                            if let Some(ct) = page.opts.cancel_token.as_ref() {
+                                ct.cancelled().await;
+                            } else {
+                                wait_cancel_signal().await;
+                            }
+                        };
+                        tokio::select! {
+                            _ = sig_fut => {
+                                let _ = cancel_remote(page.opts.port, page.task_id, true).await;
+                                return Ok(build_final_report(
+                                    &page.report_context(last_envelope.as_ref()),
+                                    TaskStatus::Cancelled,
+                                    None,
+                                    Some(cancel_reason.into()),
+                                )
+                                .await);
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                        if let Ok(Ok(check)) = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            probe_page(&page.cdp, page.selectors),
+                        )
+                        .await
+                        {
+                            page.observe_chat_url(&check.url, session, last_saved_url);
+                            if !check.approval_card_visible {
+                                cleared = true;
+                                break;
+                            }
+                        }
+                    }
+                    if cleared {
+                        eprintln!(
+                            "[GemLatch] Approval card cleared; resuming task {}...",
+                            page.task_id
+                        );
+                        stability.reset_idle();
+                        continue;
+                    }
+                }
                 let fallback =
                     available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
                 return Ok(page

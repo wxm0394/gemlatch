@@ -1,6 +1,7 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
 pub mod attach;
 mod batch;
+mod cache;
 pub mod cdp_lease;
 mod doctor;
 mod monitor;
@@ -21,6 +22,7 @@ pub use batch::{
     parse_preset_acceptance_command, prepare_batch_submission, run_delegate_batch,
     serialize_bounded_batch_json,
 };
+pub use cache::parse_cache_ttl_sec;
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
@@ -135,6 +137,18 @@ pub fn parse_web_model_candidates(values: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+pub fn parse_wait_for_approval(cli: bool, env_val: Option<&str>) -> bool {
+    if cli {
+        return true;
+    }
+    env_val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn environment_web_models() -> Vec<String> {
@@ -293,7 +307,11 @@ pub struct DelegateOptions {
     pub tab_url: Option<String>,
     pub force: bool,
     pub timeout_sec: u64,
+    #[serde(default)]
+    pub wait_for_approval: bool,
     pub approval_timeout_sec: u64,
+    #[serde(default)]
+    pub cache_ttl_sec: u64,
     pub nudge_once: bool,
     pub allow_text_sentinel: bool,
     pub format: OutputFormat,
@@ -691,6 +709,92 @@ pub fn emit_error_json(err: &DelegateError) -> String {
     value.to_string()
 }
 
+fn is_transient_refusal_report(report: &DelegateReport) -> bool {
+    if !report.changed_files.is_empty() {
+        return false;
+    }
+    let text = format!(
+        "{} {}",
+        report.summary,
+        report.web_reply_excerpt.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    text.contains("tool access unavailable")
+        || text.contains("cannot access local files")
+        || text.contains("don't have access to your local")
+        || text.contains("do not have access to your local")
+        || text.contains("unable to access tools")
+        || text.contains("无法访问本地文件")
+        || text.contains("没有权限访问本地")
+}
+
+fn should_failover_report(report: &DelegateReport) -> bool {
+    report.status == TaskStatus::RateLimited
+        || (matches!(
+            report.status,
+            TaskStatus::Failed | TaskStatus::NeedsHuman | TaskStatus::CompletedUnreported
+        ) && is_transient_refusal_report(report))
+}
+
+async fn resolve_cache_workspace(opts: &DelegateOptions) -> Option<PathBuf> {
+    if let Some(ws) = opts.workspace.as_deref() {
+        return fs::canonicalize(ws).ok().map(strip_verbatim_prefix);
+    }
+    let health = get_json::<session::HealthResponse>(opts.port, "/health", Duration::from_secs(2))
+        .await
+        .ok()?;
+    health
+        .root
+        .and_then(|r| fs::canonicalize(r).ok())
+        .map(strip_verbatim_prefix)
+}
+
+async fn execute_with_model_failover(
+    opts: DelegateOptions,
+) -> Result<DelegateReport, DelegateError> {
+    if opts.web_model_candidates.len() <= 1 || opts.continue_chat || opts.tab_url.is_some() {
+        return Box::pin(execute_delegate_internal(opts)).await;
+    }
+    let candidates = opts.web_model_candidates.clone();
+    let mut last_report: Option<DelegateReport> = None;
+    for (idx, model) in candidates.iter().enumerate() {
+        let mut attempt_opts = opts.clone();
+        attempt_opts.web_model_candidates = vec![model.clone()];
+        attempt_opts.task_reasoning = None;
+        if idx > 0 {
+            eprintln!(
+                "[GemLatch] Model failover ({}/{}): retrying with web model '{model}'...",
+                idx + 1,
+                candidates.len()
+            );
+        }
+        match Box::pin(execute_delegate_internal(attempt_opts)).await {
+            Ok(report) => {
+                if idx + 1 < candidates.len() && should_failover_report(&report) {
+                    last_report = Some(report);
+                    continue;
+                }
+                return Ok(report);
+            }
+            Err(err) => {
+                if idx + 1 < candidates.len()
+                    && matches!(
+                        err.kind,
+                        DelegateErrorKind::RateLimited | DelegateErrorKind::GateMismatch
+                    )
+                {
+                    continue;
+                }
+                if let Some(prev) = last_report {
+                    return Ok(prev);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(last_report.expect("at least one candidate ran"))
+}
+
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
     let minimum = if opts.detach { 112 } else { 40 };
@@ -699,13 +803,33 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         return EXIT_LOCAL_ERROR;
     }
     let max_stdout_bytes = opts.max_stdout_bytes - 1;
+    let cache_ctx = if opts.managed.is_none() && cache::is_cacheable(&opts) {
+        resolve_cache_workspace(&opts).await.map(|ws| {
+            let key = cache::compute_cache_key(&ws, &opts);
+            (ws, key)
+        })
+    } else {
+        None
+    };
+    if let Some((ref ws, ref key)) = cache_ctx
+        && let Some(cached) = cache::load_cached_report(ws, key, opts.cache_ttl_sec)
+    {
+        eprintln!("[GemLatch] Read-only cache hit (key={})", &key[..12]);
+        emit_report(&cached, format, max_stdout_bytes);
+        return cached.exit_code;
+    }
     let result = if opts.managed.is_some() {
         Box::pin(worker::run_managed(opts)).await
     } else {
-        Box::pin(execute_delegate_internal(opts)).await.map(Some)
+        Box::pin(execute_with_model_failover(opts)).await.map(Some)
     };
     match result {
         Ok(Some(report)) => {
+            if report.exit_code == EXIT_COMPLETED
+                && let Some((ref ws, ref key)) = cache_ctx
+            {
+                cache::store_cached_report(ws, key, &report);
+            }
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }

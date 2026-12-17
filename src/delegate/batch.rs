@@ -1774,7 +1774,12 @@ fn build_item_delegate_options(
         tab_url: None,
         force: false,
         timeout_sec,
+        wait_for_approval: super::parse_wait_for_approval(
+            false,
+            std::env::var("GEMLATCH_WAIT_FOR_APPROVAL").ok().as_deref(),
+        ),
         approval_timeout_sec: plan.defaults.approval_timeout_sec.unwrap_or(180),
+        cache_ttl_sec: 0,
         nudge_once: true,
         allow_text_sentinel: false,
         format: cli.format,

@@ -318,9 +318,18 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
-    /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
+    /// Wait in place for manual Allow/Deny clicks instead of exiting immediately (env GEMLATCH_WAIT_FOR_APPROVAL=1).
+    #[arg(long)]
+    pub(super) wait_for_approval: bool,
+    /// Maximum seconds to wait for a manual Allow click when --wait-for-approval is enabled (default 180).
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
+    /// Cache read-only (recon/review/ops) task results locally for N seconds (env GEMLATCH_CACHE_TTL_SEC; 0 disables).
+    #[arg(long)]
+    pub(super) cache_ttl_sec: Option<u64>,
+    /// Bypass local read-only result cache for this run.
+    #[arg(long)]
+    pub(super) no_cache: bool,
     /// Disable the one-time report_task_done reminder for write tasks.
     #[arg(long)]
     pub(super) no_nudge: bool,

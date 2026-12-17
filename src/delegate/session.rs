@@ -384,6 +384,14 @@ async fn idle_tab_input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> b
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn is_unhealthy_landing_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("unavailable")
+        || lower.contains("something went wrong")
+        || lower.contains("try again")
+        || lower.contains("error")
+}
+
 pub(super) async fn select_or_open_leased_tab(
     cdp_port: u16,
     targets: &[CdpTarget],
@@ -444,6 +452,7 @@ pub(super) async fn select_or_open_leased_tab(
     }
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.
+    // Evict unhealthy/frozen `/app` landing tabs only after acquiring a lease (Swarm-safe).
     for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {
         let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
             continue;
@@ -459,6 +468,11 @@ pub(super) async fn select_or_open_leased_tab(
             Ok(None) => continue,
             Err(err) => return Err(format!("failed to acquire CDP target lease: {err}")),
         };
+        if is_unhealthy_landing_title(&candidate.title) {
+            let _ = close_tab(cdp_port, &candidate.id, Duration::from_secs(2)).await;
+            drop(lease);
+            continue;
+        }
         let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
             drop(lease);
             continue;
@@ -466,12 +480,18 @@ pub(super) async fn select_or_open_leased_tab(
         let Ok(Ok(probe)) =
             tokio::time::timeout(Duration::from_secs(2), probe_page(&cdp, selectors)).await
         else {
+            let _ = close_tab(cdp_port, &candidate.id, Duration::from_secs(2)).await;
             drop(lease);
             continue;
         };
         let url_ok = probe.url.is_empty() || is_fresh_gemini_app_url(&probe.url);
+        let model_loaded = probe
+            .web_model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
         if url_ok
             && probe.input_ready
+            && model_loaded
             && probe.reply_count == 0
             && !probe.generating
             && !probe.approval_card_visible
@@ -481,6 +501,9 @@ pub(super) async fn select_or_open_leased_tab(
             && idle_tab_input_is_empty(&cdp, selectors).await
         {
             return Ok(((*candidate).clone(), false, false, lease));
+        }
+        if !model_loaded && probe.reply_count == 0 && !probe.generating {
+            let _ = close_tab(cdp_port, &candidate.id, Duration::from_secs(2)).await;
         }
         drop(lease);
     }
