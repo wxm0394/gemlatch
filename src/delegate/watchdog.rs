@@ -348,7 +348,26 @@ const TRANSIENT_WEB_REFUSAL_MARKERS: &[&str] = &[
     "something went wrong",
     "unable to complete your request",
     "encountered an error while processing",
+    "tool access unavailable",
 ];
+
+const DEFAULT_UNCLAIMED_TAB_SEC: u64 = 45;
+const UNRESPONSIVE_TAB_MARKER: &str = "Gemini Web tab did not claim the task";
+
+fn parse_unclaimed_tab_sec(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_UNCLAIMED_TAB_SEC)
+}
+
+fn is_unresponsive_tab_timeout(report: &DelegateReport) -> bool {
+    report.status == TaskStatus::TimedOut
+        && report.mcp_tool_calls == 0
+        && report.changed_files.is_empty()
+        && report
+            .action_required
+            .as_deref()
+            .is_some_and(|msg| msg.contains(UNRESPONSIVE_TAB_MARKER))
+}
 
 fn is_transient_web_refusal(report: &DelegateReport) -> bool {
     if !report.changed_files.is_empty() {
@@ -434,10 +453,19 @@ pub(super) async fn execute_delegate_internal(
         return Ok(cached);
     }
 
+    let mut unresponsive_retries = 0u32;
     loop {
         let prepared = Box::pin(prepare_delegate(opts.clone())).await?;
         let report_ws = prepared.workspace_root.clone();
         let report = Box::pin(execute_prepared(prepared)).await?;
+        if is_unresponsive_tab_timeout(&report) && unresponsive_retries < 1 {
+            unresponsive_retries += 1;
+            eprintln!(
+                "[GemLatch] Unresponsive Gemini Web tab detected (0 MCP calls); reopening a fresh /app tab and retrying once..."
+            );
+            opts.continue_chat = false;
+            continue;
+        }
         let failover_reason =
             if report.status == TaskStatus::RateLimited && report.changed_files.is_empty() {
                 Some("rate_limited")
@@ -1290,6 +1318,9 @@ async fn watchdog_loop(
     let mut nudge_deadline: Option<Instant> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut approval_wait = ApprovalWaitState::default();
+    let unclaimed_tab_sec =
+        parse_unclaimed_tab_sec(std::env::var("GEMLATCH_UNCLAIMED_TAB_SEC").ok().as_deref());
+    let mut unclaimed_started = Instant::now();
 
     loop {
         let iter_started = Instant::now();
@@ -1389,6 +1420,7 @@ async fn watchdog_loop(
             if !probe.value.approval_card_visible && approval_wait.on_cleared() {
                 eprintln!("[GemLatch] Approval card cleared; resuming task monitoring...");
                 stability.reset_idle();
+                unclaimed_started = Instant::now();
             }
         }
 
@@ -1441,6 +1473,31 @@ async fn watchdog_loop(
         });
         let has_new_reply =
             probe.reply_count > baseline_replies && (read_only || probe.last_reply_len > 0);
+        let task_claimed = envelope.is_some_and(|env| {
+            env.mcp_heartbeat.total_calls_for_task > 0 || env.task.status != TaskStatus::Pending
+        });
+        if task_claimed || probe.generating || probe.approval_card_visible || heartbeat_active {
+            unclaimed_started = Instant::now();
+        } else if unclaimed_tab_sec > 0
+            && unclaimed_started.elapsed() >= Duration::from_secs(unclaimed_tab_sec)
+        {
+            let _ = cancel_remote(page.opts.port, page.task_id, true).await;
+            let _ = close_tab(
+                page.opts.cdp_port,
+                &session.target_id,
+                Duration::from_secs(2),
+            )
+            .await;
+            return Ok(build_final_report(
+                &page.report_context(envelope),
+                TaskStatus::TimedOut,
+                None,
+                Some(format!(
+                    "{UNRESPONSIVE_TAB_MARKER} within {unclaimed_tab_sec}s; closed frozen tab for retry"
+                )),
+            ));
+        }
+
         if !stability.observe(&probe, has_new_reply, heartbeat_active) {
             sleep_remainder(iter_started, Duration::from_millis(500)).await;
             continue;
@@ -1929,5 +1986,44 @@ mod tests {
         }
         assert!(!desktop_notify_disabled(Some("0")));
         assert!(!desktop_notify_disabled(None));
+    }
+
+    #[test]
+    fn unhealthy_landing_title_and_unclaimed_timeout_helpers() {
+        use super::{
+            DEFAULT_UNCLAIMED_TAB_SEC, UNRESPONSIVE_TAB_MARKER, is_unresponsive_tab_timeout,
+            parse_unclaimed_tab_sec,
+        };
+        assert!(super::super::session::is_unhealthy_landing_title(
+            "Tool Access Unavailable - Google Gemini"
+        ));
+        assert!(super::super::session::is_unhealthy_landing_title(
+            "Something went wrong - Google Gemini"
+        ));
+        assert!(!super::super::session::is_unhealthy_landing_title(
+            "Google Gemini"
+        ));
+
+        assert_eq!(parse_unclaimed_tab_sec(None), DEFAULT_UNCLAIMED_TAB_SEC);
+        assert_eq!(parse_unclaimed_tab_sec(Some("0")), 0);
+        assert_eq!(parse_unclaimed_tab_sec(Some("60")), 60);
+        assert_eq!(
+            parse_unclaimed_tab_sec(Some("bad")),
+            DEFAULT_UNCLAIMED_TAB_SEC
+        );
+
+        let report = DelegateReport {
+            status: TaskStatus::TimedOut,
+            mcp_tool_calls: 0,
+            action_required: Some(format!(
+                "{UNRESPONSIVE_TAB_MARKER} within 45s; closed frozen tab for retry"
+            )),
+            ..DelegateReport::default()
+        };
+        assert!(is_unresponsive_tab_timeout(&report));
+
+        let mut claimed_report = report.clone();
+        claimed_report.mcp_tool_calls = 2;
+        assert!(!is_unresponsive_tab_timeout(&claimed_report));
     }
 }
