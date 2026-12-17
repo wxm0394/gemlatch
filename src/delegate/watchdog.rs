@@ -1318,9 +1318,8 @@ async fn watchdog_loop(
     let mut nudge_deadline: Option<Instant> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut approval_wait = ApprovalWaitState::default();
-    let unclaimed_tab_sec = parse_unclaimed_tab_sec(
-        std::env::var("GEMLATCH_UNCLAIMED_TAB_SEC").ok().as_deref(),
-    );
+    let unclaimed_tab_sec =
+        parse_unclaimed_tab_sec(std::env::var("GEMLATCH_UNCLAIMED_TAB_SEC").ok().as_deref());
     let mut unclaimed_started = Instant::now();
 
     loop {
@@ -1483,7 +1482,12 @@ async fn watchdog_loop(
             && unclaimed_started.elapsed() >= Duration::from_secs(unclaimed_tab_sec)
         {
             let _ = cancel_remote(page.opts.port, page.task_id, true).await;
-            let _ = close_tab(page.opts.cdp_port, &session.target_id, Duration::from_secs(2)).await;
+            let _ = close_tab(
+                page.opts.cdp_port,
+                &session.target_id,
+                Duration::from_secs(2),
+            )
+            .await;
             return Ok(build_final_report(
                 &page.report_context(envelope),
                 TaskStatus::TimedOut,
@@ -1999,7 +2003,10 @@ mod tests {
         assert_eq!(parse_unclaimed_tab_sec(None), DEFAULT_UNCLAIMED_TAB_SEC);
         assert_eq!(parse_unclaimed_tab_sec(Some("0")), 0);
         assert_eq!(parse_unclaimed_tab_sec(Some("60")), 60);
-        assert_eq!(parse_unclaimed_tab_sec(Some("bad")), DEFAULT_UNCLAIMED_TAB_SEC);
+        assert_eq!(
+            parse_unclaimed_tab_sec(Some("bad")),
+            DEFAULT_UNCLAIMED_TAB_SEC
+        );
 
         let report = DelegateReport {
             status: TaskStatus::TimedOut,
