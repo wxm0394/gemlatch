@@ -2024,7 +2024,7 @@ async fn watchdog_loop(
                     guard.release_after_send(page.opts.launch_stagger_ms).await;
                     res
                 }
-                None => Err(DomError::SendFailed),
+                None => Err(DomError::SendFailed(String::new())),
             };
             match follow_up_res {
                 Ok(()) => {
@@ -2074,7 +2074,7 @@ async fn watchdog_loop(
                     guard.release_after_send(page.opts.launch_stagger_ms).await;
                     res
                 }
-                None => Err(DomError::SendFailed),
+                None => Err(DomError::SendFailed(String::new())),
             };
             if let Err(DomError::ApprovalRequired {
                 url,

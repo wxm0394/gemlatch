@@ -1077,3 +1077,37 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
         .is_ok()
     );
 }
+
+#[test]
+fn select_doctor_gemini_tab_prefers_app_over_usage() {
+    use crate::cdp::CdpTarget;
+
+    let usage = CdpTarget {
+        id: "t1".into(),
+        target_type: "page".into(),
+        title: "Usage".into(),
+        url: "https://gemini.google.com/usage".into(),
+        web_socket_debugger_url: None,
+    };
+    let app = CdpTarget {
+        id: "t2".into(),
+        target_type: "page".into(),
+        title: "Google Gemini".into(),
+        url: "https://gemini.google.com/app?hl=en".into(),
+        web_socket_debugger_url: None,
+    };
+    let other = CdpTarget {
+        id: "t3".into(),
+        target_type: "page".into(),
+        title: "Docs".into(),
+        url: "https://example.com".into(),
+        web_socket_debugger_url: None,
+    };
+
+    let chosen = super::select_doctor_gemini_tab(&[&other, &usage, &app]).unwrap();
+    assert_eq!(chosen.id, "t2");
+
+    // Falls back to /usage when it is the only Gemini tab open.
+    let fallback = super::select_doctor_gemini_tab(&[&other, &usage]).unwrap();
+    assert_eq!(fallback.id, "t1");
+}
