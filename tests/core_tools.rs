@@ -899,8 +899,8 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
                 preset: "cargo_check".into(),
                 args: None,
                 timeout_ms: None,
-                    compact: None,
-                },
+                compact: None,
+            },
             CancellationToken::new(),
         )
         .await;
