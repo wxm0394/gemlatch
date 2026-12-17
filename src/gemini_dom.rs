@@ -621,16 +621,16 @@ pub(crate) async fn submit_prepared_prompt(
     selectors: &DomSelectors,
     before: &PageProbe,
 ) -> Result<(), DomError> {
+    let _ = cdp.bring_to_front().await;
     let clicked = click_send_button(cdp, selectors).await?;
     let mut enter_fallback_used = false;
-    let mut second_click_used = false;
     if !clicked {
         cdp.press_key("Enter", "Enter", 13).await?;
         enter_fallback_used = true;
     }
     // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
-    // On freshly opened Swarm tabs still finishing hydration, retry with focus + Enter at 1.5s
-    // and a second trusted CDP click on the send button at 3.5s before giving up after 10s.
+    // On freshly opened Swarm tabs still finishing hydration, retry once with focus + Enter at
+    // 1.5s (without clicking the send button a second time) before timing out after 10s.
     let started = tokio::time::Instant::now();
     let confirm_deadline = started + Duration::from_secs(10);
     let mut last_probe: Option<PageProbe> = None;
@@ -642,24 +642,19 @@ pub(crate) async fn submit_prepared_prompt(
         {
             return Ok(());
         }
-        let elapsed = started.elapsed();
-        if !enter_fallback_used && elapsed >= Duration::from_millis(1500) {
+        if !enter_fallback_used && started.elapsed() >= Duration::from_millis(1500) {
             enter_fallback_used = true;
             let _ = cdp.bring_to_front().await;
             let _ = focus_input(cdp, selectors).await;
             let _ = collapse_caret_to_end(cdp, selectors).await;
             let _ = cdp.press_key("Enter", "Enter", 13).await;
-        } else if !second_click_used && elapsed >= Duration::from_millis(3500) {
-            second_click_used = true;
-            let _ = cdp.bring_to_front().await;
-            let _ = click_send_button(cdp, selectors).await;
         }
         last_probe = Some(after);
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let diag = match last_probe {
         Some(after) => format!(
-            " (clicked={clicked}, enter_fallback={enter_fallback_used}, second_click={second_click_used}, url={}, ready_state={}, input_ready={}, input_empty={}, send_enabled={}, generating={}, replies={}->{})",
+            " (clicked={clicked}, enter_fallback={enter_fallback_used}, url={}, ready_state={}, input_ready={}, input_empty={}, send_enabled={}, generating={}, replies={}->{})",
             after.url,
             after.ready_state,
             after.input_ready,
@@ -669,9 +664,7 @@ pub(crate) async fn submit_prepared_prompt(
             before.reply_count,
             after.reply_count
         ),
-        None => format!(
-            " (clicked={clicked}, enter_fallback={enter_fallback_used}, second_click={second_click_used})"
-        ),
+        None => format!(" (clicked={clicked}, enter_fallback={enter_fallback_used})"),
     };
     Err(DomError::SendFailed(diag))
 }
