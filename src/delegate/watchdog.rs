@@ -2603,14 +2603,23 @@ mod tests {
             budget.observe(start + Duration::from_secs(800), 1800, &active1, 600, 1),
             start + Duration::from_secs(850)
         );
-        // Further calls extend up to the 1200s cap, never past it.
+        // Further calls before the 850s deadline extend to 820 + 300 = 1120s.
         let active2 = McpHeartbeat {
+            total_calls_for_task: 14,
+            ..Default::default()
+        };
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(820), 1820, &active2, 600, 1),
+            start + Duration::from_secs(1120)
+        );
+        // Active work at 1050s (still before 1120s) is capped at 1200s, never past it.
+        let active3 = McpHeartbeat {
             total_calls_for_task: 20,
             in_flight_calls: 1,
             ..Default::default()
         };
         assert_eq!(
-            budget.observe(start + Duration::from_secs(1050), 2050, &active2, 600, 1),
+            budget.observe(start + Duration::from_secs(1050), 2050, &active3, 600, 1),
             start + Duration::from_secs(1200)
         );
     }
