@@ -905,9 +905,11 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             {
                 cache::store_cached_report(ws, key, &report);
             }
-            if report.exit_code == EXIT_COMPLETED && delete_chat_after {
-                match cleanup::delete_chat_after_delegate(cleanup_cdp_port, &report.chat_url).await
-                {
+            if report.exit_code == EXIT_COMPLETED
+                && delete_chat_after
+                && let Some(ref chat_url) = report.chat_url
+            {
+                match cleanup::delete_chat_after_delegate(cleanup_cdp_port, chat_url).await {
                     Ok(cleanup::DeleteChatOutcome::Deleted) => {
                         eprintln!("[GemLatch] Deleted Gemini chat after completion.");
                     }
