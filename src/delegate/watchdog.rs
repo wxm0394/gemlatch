@@ -1209,12 +1209,13 @@ impl DelegatePage<'_> {
                     }
                 } else if page_interactive {
                     // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
-                    // long after Angular/Quill controls are mounted. Require five consecutive
-                    // responsive probes (~2s) even when gates are mounted so Angular submit
-                    // handlers finish hydrating on freshly opened Swarm tabs before dispatching.
+                    // while Angular is still hydrating submit handlers. Wait longer (~10s) when
+                    // the top-bar model selector has not mounted yet (`web_model` is None), and
+                    // ~3.2s once mounted, so Send clicks are not swallowed on cold `/app` tabs.
                     interactive_ready_streak = interactive_ready_streak.saturating_add(1);
+                    let required_streak = interactive_ready_required_streak(probe.web_model.is_some());
                     let interactive_ok =
-                        interactive_ready_streak >= 5 && (!has_gates || gates_mounted);
+                        interactive_ready_streak >= required_streak && (!has_gates || gates_mounted);
                     if interactive_ok {
                         let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
@@ -2393,6 +2394,10 @@ async fn finish_with_fallback(
     confirmed_report(report, confirmation)
 }
 
+fn interactive_ready_required_streak(model_mounted: bool) -> u8 {
+    if model_mounted { 8 } else { 25 }
+}
+
 struct FallbackClassification {
     status: TaskStatus,
     summary: &'static str,
@@ -2468,8 +2473,8 @@ fn classify_fallback_reply(
 mod tests {
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
-        TaskStatus, classify_fallback_reply, desktop_notify_disabled, looks_like_gemini_web_error,
-        nudge_prompt_for_reply,
+        TaskStatus, classify_fallback_reply, desktop_notify_disabled,
+        interactive_ready_required_streak, looks_like_gemini_web_error, nudge_prompt_for_reply,
     };
 
     #[test]
@@ -2764,5 +2769,11 @@ mod tests {
             normal_nudge,
             "Please call report_task_done for task_id=\"task_123\" now."
         );
+    }
+
+    #[test]
+    fn interactive_ready_streak_waits_longer_before_model_mounts() {
+        assert_eq!(interactive_ready_required_streak(false), 25);
+        assert_eq!(interactive_ready_required_streak(true), 8);
     }
 }
