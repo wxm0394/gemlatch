@@ -264,14 +264,17 @@ async fn main() {
                     args.base_ref.as_deref().unwrap_or("HEAD")
                 );
             }
+            let timeout_sec = gemlatch::delegate::parse_timeout_sec(
+                args.timeout_sec,
+                std::env::var("GEMLATCH_TIMEOUT_SEC").ok().as_deref(),
+            );
             let managed = (args.isolate || args.detach).then(|| {
                 gemlatch::runtime_state::ManagedTaskRequest {
                     isolate: args.isolate,
                     base_ref: args.base_ref,
                     export_patch_only: args.export_patch_only,
                     share_cargo_target: args.share_cargo_target,
-                    timeout_sec: args
-                        .timeout_sec
+                    timeout_sec: timeout_sec
                         .saturating_add(if args.cross_review {
                             args.review_timeout_sec
                         } else {
@@ -312,7 +315,7 @@ async fn main() {
                 continue_chat: args.continue_chat || args.tab_url.is_some(),
                 tab_url: args.tab_url,
                 force: args.force,
-                timeout_sec: args.timeout_sec,
+                timeout_sec,
                 wait_for_approval: gemlatch::delegate::parse_wait_for_approval(
                     args.wait_for_approval,
                     std::env::var("GEMLATCH_WAIT_FOR_APPROVAL").ok().as_deref(),

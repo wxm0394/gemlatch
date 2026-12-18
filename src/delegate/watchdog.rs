@@ -1612,18 +1612,54 @@ fn available_reply<'a>(preview: &'a str, saved_reply: Option<&'a str>) -> &'a st
 }
 
 /// Acceptance may outlive execution, but its allowance is fixed at first observation.
+fn parse_activity_extend_sec() -> u64 {
+    std::env::var("GEMLATCH_ACTIVITY_EXTEND_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(0, 1800))
+        .unwrap_or(300)
+}
+
+fn parse_max_timeout_sec(base_timeout_sec: u64) -> u64 {
+    let floor = base_timeout_sec.max(5);
+    let default_cap = floor.max(3600);
+    std::env::var("GEMLATCH_MAX_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(floor, 86400))
+        .unwrap_or(default_cap)
+}
+
 /// Wall time identifies the phase start; monotonic time enforces the frozen deadline.
 struct AcceptanceDeadline {
     execution: Instant,
     execution_unix: u64,
+    max_execution: Instant,
+    activity_extend_sec: u64,
+    last_total_calls: u64,
     acceptance: Option<(u64, Instant)>,
 }
 
 impl AcceptanceDeadline {
+    #[cfg(test)]
     fn new(now: Instant, unix_now: u64, timeout_sec: u64) -> Self {
+        Self::with_activity_extension(now, unix_now, timeout_sec, 0, timeout_sec)
+    }
+
+    fn with_activity_extension(
+        now: Instant,
+        unix_now: u64,
+        timeout_sec: u64,
+        activity_extend_sec: u64,
+        max_timeout_sec: u64,
+    ) -> Self {
+        let cap = max_timeout_sec.max(timeout_sec);
         Self {
             execution: now + Duration::from_secs(timeout_sec),
             execution_unix: unix_now.saturating_add(timeout_sec),
+            max_execution: now + Duration::from_secs(cap),
+            activity_extend_sec,
+            last_total_calls: 0,
             acceptance: None,
         }
     }
@@ -1636,6 +1672,20 @@ impl AcceptanceDeadline {
         command_timeout_sec: u64,
         command_count: usize,
     ) -> Instant {
+        if self.activity_extend_sec > 0
+            && now < self.execution
+            && (heartbeat.total_calls_for_task > self.last_total_calls
+                || heartbeat.in_flight_calls > 0)
+        {
+            self.last_total_calls = self.last_total_calls.max(heartbeat.total_calls_for_task);
+            let extended =
+                (now + Duration::from_secs(self.activity_extend_sec)).min(self.max_execution);
+            if extended > self.execution {
+                let delta = extended.saturating_duration_since(self.execution).as_secs();
+                self.execution = extended;
+                self.execution_unix = self.execution_unix.saturating_add(delta);
+            }
+        }
         let start = heartbeat.acceptance_started_unix;
         if heartbeat.acceptance_in_flight == 0
             || start == 0
@@ -1671,8 +1721,13 @@ async fn watchdog_loop(
     last_saved_url: &mut String,
 ) -> Result<DelegateReport, DelegateError> {
     let timeout = page.opts.timeout_sec.max(5);
-    let mut deadline =
-        AcceptanceDeadline::new(Instant::now(), crate::runtime_state::unix_now(), timeout);
+    let mut deadline = AcceptanceDeadline::with_activity_extension(
+        Instant::now(),
+        crate::runtime_state::unix_now(),
+        timeout,
+        parse_activity_extend_sec(),
+        parse_max_timeout_sec(timeout),
+    );
     let read_only = page.opts.template.is_some_and(TaskTemplate::is_read_only);
     let mut baseline_replies = baseline.replies;
     let mut baseline_fingerprint = baseline.fingerprint;
@@ -2470,6 +2525,50 @@ mod tests {
             expired.observe(observed, 5000, &heartbeat, 600, 16),
             observed.min(now + Duration::from_secs(3690))
         );
+    }
+
+    #[test]
+    fn activity_sliding_timeout_extends_on_mcp_calls_and_respects_cap() {
+        let start = Instant::now();
+        let mut budget = AcceptanceDeadline::with_activity_extension(start, 1000, 600, 300, 1200);
+        // No activity: deadline stays at 600s.
+        let idle = McpHeartbeat::default();
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(500), 1500, &idle, 600, 1),
+            start + Duration::from_secs(600)
+        );
+        // Active MCP tool call at 550s extends deadline to 550 + 300 = 850s.
+        let active1 = McpHeartbeat {
+            total_calls_for_task: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(550), 1550, &active1, 600, 1),
+            start + Duration::from_secs(850)
+        );
+        // Repeated observation without new calls or in-flight does not extend further.
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(800), 1800, &active1, 600, 1),
+            start + Duration::from_secs(850)
+        );
+        // Further calls extend up to the 1200s cap, never past it.
+        let active2 = McpHeartbeat {
+            total_calls_for_task: 20,
+            in_flight_calls: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(1050), 2050, &active2, 600, 1),
+            start + Duration::from_secs(1200)
+        );
+    }
+
+    #[test]
+    fn parse_timeout_sec_prefers_cli_then_env_then_default() {
+        assert_eq!(super::super::parse_timeout_sec(Some(900), Some("1800")), 900);
+        assert_eq!(super::super::parse_timeout_sec(None, Some("1800")), 1800);
+        assert_eq!(super::super::parse_timeout_sec(None, None), 600);
+        assert_eq!(super::super::parse_timeout_sec(None, Some("invalid")), 600);
     }
 
     #[test]
