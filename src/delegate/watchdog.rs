@@ -2119,10 +2119,7 @@ async fn watchdog_loop(
         if page.opts.nudge_once && nudge_deadline.is_none() {
             stability.reset_idle();
             nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
-            let nudge = format!(
-                "Please call report_task_done for task_id=\"{}\" now.",
-                page.task_id
-            );
+            let nudge = nudge_prompt_for_reply(page.task_id, fallback);
             let nudge_res = match page.acquire_follow_up_guard().await {
                 Some(guard) => {
                     let res = send_prompt(&page.cdp, page.selectors, None, &nudge).await;
@@ -2367,43 +2364,26 @@ async fn finish_with_fallback(
             .await;
     }
 
-    let looks_like_question = (git_stat.trim().is_empty()
-        || git_stat.starts_with("[Git status unavailable"))
-        && reply
-            .as_deref()
-            .is_some_and(|text| text.trim_end().ends_with(['?', '？']));
-    let status = if looks_like_question {
-        TaskStatus::NeedsInput
-    } else {
-        TaskStatus::CompletedUnreported
-    };
-    let fallback_summary = if looks_like_question {
-        "Gemini Web asked a clarifying question; see web_reply_excerpt."
-    } else {
-        "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat."
-    };
+    let classified = classify_fallback_reply(reply.as_deref(), reply_preview, &git_stat);
     let reply = reply.unwrap_or_else(|| reply_preview.to_owned());
-    let questions = if looks_like_question {
-        vec![reply.clone()]
-    } else {
-        vec![]
-    };
     let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
         FinalizeRemoteInput {
-            questions: &questions,
-            ..FinalizeRemoteInput::new(status, fallback_summary)
+            blockers: &classified.blockers,
+            questions: &classified.questions,
+            ..FinalizeRemoteInput::new(classified.status, classified.summary)
         },
     )
     .await;
     let report = assemble_and_persist_reports(
         &page.report_context(envelope),
-        status,
+        classified.status,
         ReportAssemblyInput {
-            summary: fallback_summary.into(),
+            summary: classified.summary.into(),
             git_stat,
-            questions,
+            questions: classified.questions,
+            blockers: classified.blockers,
             web_reply_excerpt: Some(reply),
             allow_compact_excerpt: true,
             ..Default::default()
@@ -2413,11 +2393,83 @@ async fn finish_with_fallback(
     confirmed_report(report, confirmation)
 }
 
+struct FallbackClassification {
+    status: TaskStatus,
+    summary: &'static str,
+    questions: Vec<String>,
+    blockers: Vec<String>,
+}
+
+fn looks_like_gemini_web_error(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("i seem to be encountering an error")
+        || lower == "something went wrong"
+        || lower.starts_with("something went wrong.")
+        || lower.starts_with("something went wrong,")
+        || lower.starts_with("something went wrong!")
+        || lower.contains("there was an error generating a response")
+        || lower.contains("an error occurred while generating")
+        || lower.starts_with("出了点问题")
+        || lower.starts_with("出错了，请稍后重试")
+        || lower.starts_with("出错了,请稍后重试")
+        || lower.starts_with("生成回答时出错")
+}
+
+fn nudge_prompt_for_reply(task_id: &str, reply_preview: &str) -> String {
+    if looks_like_gemini_web_error(reply_preview) {
+        format!(
+            "The previous turn hit a Gemini Web error. Please continue task_id=\"{task_id}\" from where you left off (inspect existing workspace changes first so you do not repeat completed edits), finish any remaining steps, and call report_task_done when finished."
+        )
+    } else {
+        format!("Please call report_task_done for task_id=\"{task_id}\" now.")
+    }
+}
+
+fn classify_fallback_reply(
+    reply: Option<&str>,
+    reply_preview: &str,
+    git_stat: &str,
+) -> FallbackClassification {
+    let effective = reply.unwrap_or(reply_preview);
+    if looks_like_gemini_web_error(effective) {
+        return FallbackClassification {
+            status: TaskStatus::Failed,
+            summary: "Gemini Web returned a transient backend error before calling report_task_done; see web_reply_excerpt and git_diff_stat.",
+            questions: vec![],
+            blockers: vec![effective.to_owned()],
+        };
+    }
+
+    let looks_like_question = (git_stat.trim().is_empty()
+        || git_stat.starts_with("[Git status unavailable"))
+        && reply.is_some_and(|text| text.trim_end().ends_with(['?', '？']));
+    if looks_like_question {
+        return FallbackClassification {
+            status: TaskStatus::NeedsInput,
+            summary: "Gemini Web asked a clarifying question; see web_reply_excerpt.",
+            questions: vec![effective.to_owned()],
+            blockers: vec![],
+        };
+    }
+
+    FallbackClassification {
+        status: TaskStatus::CompletedUnreported,
+        summary: "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat.",
+        questions: vec![],
+        blockers: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
-        desktop_notify_disabled,
+        TaskStatus, classify_fallback_reply, desktop_notify_disabled, looks_like_gemini_web_error,
+        nudge_prompt_for_reply,
     };
 
     #[test]
@@ -2661,5 +2713,47 @@ mod tests {
         }
         assert!(!desktop_notify_disabled(Some("0")));
         assert!(!desktop_notify_disabled(None));
+    }
+
+    #[test]
+    fn gemini_web_error_is_classified_as_failed_not_needs_input() {
+        let err_reply = "I seem to be encountering an error. Can I try something else for you?";
+        assert!(looks_like_gemini_web_error(err_reply));
+        assert!(looks_like_gemini_web_error("Something went wrong. Please try again."));
+        assert!(looks_like_gemini_web_error("出了点问题，请稍后重试。"));
+        assert!(!looks_like_gemini_web_error(
+            "Should I overwrite the existing config file?"
+        ));
+        assert!(!looks_like_gemini_web_error(&format!(
+            "{} I seem to be encountering an error in the test fixture.",
+            "a".repeat(250)
+        )));
+
+        let classified = classify_fallback_reply(Some(err_reply), err_reply, "");
+        assert_eq!(classified.status, TaskStatus::Failed);
+        assert!(classified.questions.is_empty());
+        assert_eq!(classified.blockers, vec![err_reply]);
+
+        let question = "Should I keep the existing database schema?";
+        let classified_q = classify_fallback_reply(Some(question), question, "");
+        assert_eq!(classified_q.status, TaskStatus::NeedsInput);
+        assert_eq!(classified_q.questions, vec![question]);
+        assert!(classified_q.blockers.is_empty());
+    }
+
+    #[test]
+    fn nudge_prompt_requests_recovery_after_gemini_web_error() {
+        let err_nudge = nudge_prompt_for_reply(
+            "task_123",
+            "I seem to be encountering an error. Can I try something else for you?",
+        );
+        assert!(err_nudge.contains("continue task_id=\"task_123\""));
+        assert!(err_nudge.contains("report_task_done"));
+
+        let normal_nudge = nudge_prompt_for_reply("task_123", "All edits are done.");
+        assert_eq!(
+            normal_nudge,
+            "Please call report_task_done for task_id=\"task_123\" now."
+        );
     }
 }
