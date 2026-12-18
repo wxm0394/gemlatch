@@ -240,6 +240,7 @@ mod tests {
             wait_for_approval: false,
             approval_timeout_sec: 180,
             cache_ttl_sec: 3600,
+            delete_chat_after: false,
             nudge_once: true,
             allow_text_sentinel: false,
             format: OutputFormat::Json,

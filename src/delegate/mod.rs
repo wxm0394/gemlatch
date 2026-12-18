@@ -2,6 +2,7 @@
 pub mod attach;
 mod batch;
 mod cache;
+pub mod cleanup;
 pub mod cdp_lease;
 mod doctor;
 mod monitor;
@@ -23,6 +24,7 @@ pub use batch::{
     serialize_bounded_batch_json,
 };
 pub use cache::parse_cache_ttl_sec;
+pub use cleanup::run_cleanup_chats;
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
@@ -149,6 +151,10 @@ pub fn parse_wait_for_approval(cli: bool, env_val: Option<&str>) -> bool {
             "1" | "true" | "yes" | "on"
         )
     })
+}
+
+pub fn parse_delete_chat_after(cli: bool, env_val: Option<&str>) -> bool {
+    parse_wait_for_approval(cli, env_val)
 }
 
 fn environment_web_models() -> Vec<String> {
@@ -312,6 +318,8 @@ pub struct DelegateOptions {
     pub approval_timeout_sec: u64,
     #[serde(default)]
     pub cache_ttl_sec: u64,
+    #[serde(default)]
+    pub delete_chat_after: bool,
     pub nudge_once: bool,
     pub allow_text_sentinel: bool,
     pub format: OutputFormat,
@@ -862,6 +870,8 @@ async fn execute_with_model_failover(
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
+    let delete_chat_after = opts.delete_chat_after && !opts.continue_chat;
+    let cleanup_cdp_port = opts.cdp_port;
     let minimum = if opts.detach { 112 } else { 40 };
     if opts.max_stdout_bytes < minimum {
         eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
@@ -894,6 +904,18 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 && let Some((ref ws, ref key)) = cache_ctx
             {
                 cache::store_cached_report(ws, key, &report);
+            }
+            if report.exit_code == EXIT_COMPLETED && delete_chat_after {
+                match cleanup::delete_chat_after_delegate(cleanup_cdp_port, &report.chat_url).await
+                {
+                    Ok(cleanup::DeleteChatOutcome::Deleted) => {
+                        eprintln!("[GemLatch] Deleted Gemini chat after completion.");
+                    }
+                    Ok(cleanup::DeleteChatOutcome::NotFoundInSidebar) => {}
+                    Err(err) => {
+                        eprintln!("[GemLatch] Post-task chat cleanup skipped: {err}");
+                    }
+                }
             }
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code

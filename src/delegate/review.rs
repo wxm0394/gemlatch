@@ -245,6 +245,7 @@ pub(super) async fn run_cross_review(
         wait_for_approval: primary_opts.wait_for_approval,
         approval_timeout_sec: primary_opts.approval_timeout_sec,
         cache_ttl_sec: 0,
+        delete_chat_after: false,
         nudge_once: primary_opts.nudge_once,
         allow_text_sentinel: false,
         format: primary_opts.format,

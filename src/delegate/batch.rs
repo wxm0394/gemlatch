@@ -1780,6 +1780,7 @@ fn build_item_delegate_options(
         ),
         approval_timeout_sec: plan.defaults.approval_timeout_sec.unwrap_or(180),
         cache_ttl_sec: 0,
+        delete_chat_after: false,
         nudge_once: true,
         allow_text_sentinel: false,
         format: cli.format,
