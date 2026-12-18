@@ -315,9 +315,9 @@ pub(super) struct DelegateArgs {
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
-    /// Overall delegation timeout in seconds.
-    #[arg(long, default_value_t = 600)]
-    pub(super) timeout_sec: u64,
+    /// Overall delegation timeout in seconds (env GEMLATCH_TIMEOUT_SEC; default 600).
+    #[arg(long)]
+    pub(super) timeout_sec: Option<u64>,
     /// Wait in place for manual Allow/Deny clicks instead of exiting immediately (env GEMLATCH_WAIT_FOR_APPROVAL=1).
     #[arg(long)]
     pub(super) wait_for_approval: bool,

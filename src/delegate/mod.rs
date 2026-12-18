@@ -157,6 +157,16 @@ pub fn parse_delete_chat_after(cli: bool, env_val: Option<&str>) -> bool {
     parse_wait_for_approval(cli, env_val)
 }
 
+pub fn parse_timeout_sec(cli: Option<u64>, env_val: Option<&str>) -> u64 {
+    if let Some(secs) = cli {
+        return secs.max(5);
+    }
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(5, 86400))
+        .unwrap_or(600)
+}
+
 fn environment_web_models() -> Vec<String> {
     std::env::var("GEMLATCH_WEB_MODEL")
         .map(|value| parse_web_model_candidates(&[value]))
