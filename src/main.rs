@@ -8,7 +8,7 @@ use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
     run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
-    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    run_doctor, run_cleanup_chats, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
     run_workspace_get, run_workspace_set, run_workspace_writes,
 };
 use gemlatch::guard::ExecutionGuard;
@@ -323,6 +323,10 @@ async fn main() {
                     args.no_cache,
                     std::env::var("GEMLATCH_CACHE_TTL_SEC").ok().as_deref(),
                 ),
+                delete_chat_after: gemlatch::delegate::parse_delete_chat_after(
+                    args.delete_chat_after,
+                    std::env::var("GEMLATCH_DELETE_CHAT_AFTER").ok().as_deref(),
+                ),
                 nudge_once: !args.no_nudge,
                 allow_text_sentinel: args.allow_text_sentinel,
                 format,
@@ -426,6 +430,13 @@ async fn main() {
         }
         Some(Commands::Task { action }) => {
             let code = match action {
+                TaskAction::CleanupChats {
+                    port,
+                    cdp_port,
+                    workspace,
+                    dry_run,
+                    limit,
+                } => run_cleanup_chats(port, cdp_port, workspace, dry_run, limit as usize).await,
                 TaskAction::ProbeCdp {
                     cdp_port,
                     selectors,

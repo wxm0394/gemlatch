@@ -330,6 +330,9 @@ pub(super) struct DelegateArgs {
     /// Bypass local read-only result cache for this run.
     #[arg(long)]
     pub(super) no_cache: bool,
+    /// Delete the GemLatch-created Gemini Web conversation after a completed run (env GEMLATCH_DELETE_CHAT_AFTER=1; ignored with --continue).
+    #[arg(long)]
+    pub(super) delete_chat_after: bool,
     /// Disable the one-time report_task_done reminder for write tasks.
     #[arg(long)]
     pub(super) no_nudge: bool,
@@ -422,6 +425,22 @@ pub(super) struct DelegateBatchArgs {
 
 #[derive(Subcommand)]
 pub(super) enum TaskAction {
+    /// Delete GemLatch-created Gemini Web chats recorded in `.mcp-trash/reports/*.json` via Chrome CDP.
+    CleanupChats {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        /// Workspace director(ies) to scan for `.mcp-trash/reports/*.json` (defaults to active gateway workspace).
+        #[arg(long)]
+        workspace: Vec<PathBuf>,
+        /// Print matching GemLatch chat IDs without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum number of chats to delete in one run.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=500))]
+        limit: u64,
+    },
     /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
     ProbeCdp {
         #[arg(long, default_value_t = 9222)]
