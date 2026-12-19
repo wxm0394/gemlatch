@@ -24,6 +24,8 @@ pub struct ManagedTaskRequest {
     pub share_cargo_target: bool,
     pub timeout_sec: u64,
     pub worker_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
 }
 
 impl Default for ManagedTaskRequest {
@@ -35,6 +37,7 @@ impl Default for ManagedTaskRequest {
             share_cargo_target: false,
             timeout_sec: 600,
             worker_pid: None,
+            branch_name: None,
         }
     }
 }

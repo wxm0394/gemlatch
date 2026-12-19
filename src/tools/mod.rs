@@ -864,6 +864,61 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
         .map_err(|error| McpError::invalid_params(error.to_string(), None))
 }
 
+/// Converts GemLatch MCP tool definitions into OpenAI `/v1/chat/completions`
+/// `tools` schema objects (omitting host-only `batch_*` orchestration tools).
+pub fn openai_tool_definitions(options: ToolOptions) -> Vec<serde_json::Value> {
+    tool_definitions_with_options(options)
+        .into_iter()
+        .filter(|tool| !is_batch_orchestration_tool(tool.name.as_ref()))
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name.as_ref(),
+                    "description": tool.description.as_deref().unwrap_or(""),
+                    "parameters": serde_json::Value::Object((*tool.input_schema).clone()),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Dispatches a tool directly in-process against `AgentTools`, bypassing MCP/HTTP framing.
+pub async fn invoke_tool_local(
+    core: Arc<AgentTools>,
+    name: &str,
+    args: serde_json::Value,
+    cancel: CancellationToken,
+) -> Result<(String, bool), String> {
+    let arguments = match args {
+        serde_json::Value::Object(mut map) => {
+            if !matches!(name, "get_pending_task" | "report_task_done") {
+                map.remove("task_id");
+            }
+            Some(map)
+        }
+        serde_json::Value::Null => None,
+        other => {
+            return Err(format!("tool arguments must be a JSON object, got {other}"));
+        }
+    };
+    let mut params = CallToolRequestParams::new(name.to_owned());
+    if let Some(map) = arguments {
+        params = params.with_arguments(map);
+    }
+    let output = dispatch_tool(core, params, cancel)
+        .await
+        .map_err(|err| err.message.to_string())?;
+    let mut parts = Vec::new();
+    for block in &output.content {
+        if let Some(t) = block.as_text() {
+            parts.push(t.text.as_str());
+        }
+    }
+    Ok((parts.join("
+"), output.is_error))
+}
+
 async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,

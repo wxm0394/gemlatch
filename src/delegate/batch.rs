@@ -22,7 +22,7 @@ use crate::sandbox::{SandboxPath, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, TaskTemplate};
 use crate::write_fence::WriteFence;
 
-use super::TaskReasoning;
+use super::{DelegateBackend, TaskReasoning};
 use super::report::DelegateReport;
 use super::session::{TaskEnvelope, classify_http_error};
 use super::watchdog::execute_delegate_internal;
@@ -148,6 +148,16 @@ pub struct BatchDefaults {
     pub share_cargo_target: Option<bool>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub backend: Option<DelegateBackend>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub api_model: Option<String>,
+    #[serde(default)]
+    pub escalate_model: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -198,6 +208,16 @@ pub struct BatchTaskItem {
     pub exclusive_group: Option<String>,
     #[serde(default)]
     pub context_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub backend: Option<DelegateBackend>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub api_model: Option<String>,
+    #[serde(default)]
+    pub escalate_model: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -397,6 +417,11 @@ pub struct BatchCliOptions {
     pub report_path: Option<PathBuf>,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+    pub backend: Option<DelegateBackend>,
+    pub api_base: Option<String>,
+    pub api_model: Option<String>,
+    pub escalate_model: Option<String>,
+    pub max_turns: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -423,6 +448,20 @@ pub struct BatchItemCompact {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1469,6 +1508,13 @@ fn item_from_report(
         model_source,
         target_id: rep.target_id.clone(),
         isolation_branch: rep.isolation.as_ref().map(|i| i.isolation_branch.clone()),
+        backend: rep.backend.clone(),
+        api_model: rep.api_model.clone(),
+        escalated_from: rep.escalated_from.clone(),
+        acceptance_passed: rep.acceptance_passed,
+        git_diff_stat: (!rep.git_diff_stat.is_empty()).then(|| rep.git_diff_stat.clone()),
+        prompt_tokens: rep.prompt_tokens,
+        completion_tokens: rep.completion_tokens,
         commit_sha: rep.isolation.as_ref().and_then(|i| i.commit_sha.clone()),
         send_phase: rep.send_phase.clone(),
         artifact_status: rep
@@ -1509,6 +1555,13 @@ fn item_from_error(
         model_source,
         target_id: None,
         isolation_branch: None,
+        backend: None,
+        api_model: None,
+        escalated_from: None,
+        acceptance_passed: None,
+        git_diff_stat: None,
+        prompt_tokens: None,
+        completion_tokens: None,
         commit_sha: None,
         send_phase: err.send_phase.clone(),
         artifact_status: None,
@@ -1536,6 +1589,13 @@ fn skipped_item(id: String, index: usize, reason: String) -> BatchItemCompact {
         model_source: String::new(),
         target_id: None,
         isolation_branch: None,
+        backend: None,
+        api_model: None,
+        escalated_from: None,
+        acceptance_passed: None,
+        git_diff_stat: None,
+        prompt_tokens: None,
+        completion_tokens: None,
         commit_sha: None,
         send_phase: None,
         artifact_status: None,
@@ -1571,6 +1631,13 @@ fn compact_from_checkpoint_item(cp: &BatchCheckpointItem) -> BatchItemCompact {
         model_source: String::new(),
         target_id: cp.target_id.clone(),
         isolation_branch: cp.isolation_branch.clone(),
+        backend: None,
+        api_model: None,
+        escalated_from: None,
+        acceptance_passed: None,
+        git_diff_stat: None,
+        prompt_tokens: None,
+        completion_tokens: None,
         commit_sha: cp.commit_sha.clone(),
         send_phase: (!cp.send_phase.is_empty()).then(|| cp.send_phase.clone()),
         artifact_status: cp.artifact_status.clone(),
@@ -1693,10 +1760,38 @@ fn build_item_delegate_options(
                 Vec::new(),
                 Vec::new(),
             )
-        } else if task.isolate_effective {
+        } else if task.isolate_effective
+            || (task
+                .item
+                .backend
+                .or(cli.backend)
+                .or(plan.defaults.backend)
+                .unwrap_or_else(|| {
+                    super::parse_backend(None, std::env::var("GEMLATCH_BACKEND").ok().as_deref())
+                })
+                == DelegateBackend::Api
+                && task.item.isolate != Some(false)
+                && plan.defaults.isolate != Some(false))
+        {
             let managed_timeout = timeout_sec
                 .saturating_add(if cross_review { review_timeout_sec } else { 0 })
                 .saturating_add(60);
+            let branch_name = if task
+                .item
+                .backend
+                .or(cli.backend)
+                .or(plan.defaults.backend)
+                == Some(DelegateBackend::Api)
+            {
+                let safe_slug: String = task
+                    .id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+                    .collect();
+                Some(format!("night-factory/{}/{}", plan.batch_id, safe_slug))
+            } else {
+                None
+            };
             (
                 Some(ManagedTaskRequest {
                     isolate: true,
@@ -1705,6 +1800,7 @@ fn build_item_delegate_options(
                     share_cargo_target: task.share_cargo_target,
                     timeout_sec: managed_timeout,
                     worker_pid: Some(std::process::id()),
+                    branch_name,
                 }),
                 task.item.template,
                 task.item.allow_write.clone(),
@@ -1814,6 +1910,37 @@ fn build_item_delegate_options(
         launch_stagger_ms,
         cancel_token,
         dispatch_paused: None,
+        backend: task
+            .item
+            .backend
+            .or(cli.backend)
+            .or(plan.defaults.backend)
+            .unwrap_or_else(|| {
+                super::parse_backend(None, std::env::var("GEMLATCH_BACKEND").ok().as_deref())
+            }),
+        api_base: task
+            .item
+            .api_base
+            .clone()
+            .or_else(|| cli.api_base.clone())
+            .or_else(|| plan.defaults.api_base.clone()),
+        api_model: task
+            .item
+            .api_model
+            .clone()
+            .or_else(|| cli.api_model.clone())
+            .or_else(|| plan.defaults.api_model.clone()),
+        escalate_model: task
+            .item
+            .escalate_model
+            .clone()
+            .or_else(|| cli.escalate_model.clone())
+            .or_else(|| plan.defaults.escalate_model.clone()),
+        max_turns: task
+            .item
+            .max_turns
+            .or(cli.max_turns)
+            .or(plan.defaults.max_turns),
     };
     (opts, prompt_truncated_bytes, model_source.to_owned())
 }
@@ -2531,7 +2658,9 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     let queue_wait_ms = started.elapsed().as_millis() as u64;
                     join_set.spawn(async move {
                         let item_started = Instant::now();
-                        let outcome = if is_managed {
+                        let outcome = if item_opts.backend == DelegateBackend::Api {
+                            Box::pin(super::api_worker::execute_api_delegate(item_opts)).await
+                        } else if is_managed {
                             Box::pin(run_managed_foreground(item_opts)).await
                         } else {
                             Box::pin(execute_delegate_internal(item_opts)).await

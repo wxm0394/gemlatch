@@ -1,5 +1,6 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
-pub mod attach;
+pub mod api_worker;
+mod attach;
 mod batch;
 mod cache;
 pub mod cleanup;
@@ -296,6 +297,33 @@ impl TaskReasoning {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DelegateBackend {
+    #[default]
+    Cdp,
+    Api,
+}
+
+impl DelegateBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cdp => "cdp",
+            Self::Api => "api",
+        }
+    }
+}
+
+pub fn parse_backend(cli: Option<DelegateBackend>, env_val: Option<&str>) -> DelegateBackend {
+    if let Some(b) = cli {
+        return b;
+    }
+    match env_val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("api") => DelegateBackend::Api,
+        _ => DelegateBackend::Cdp,
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DelegateOptions {
     pub prompt: String,
@@ -362,6 +390,16 @@ pub struct DelegateOptions {
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     #[serde(skip)]
     pub dispatch_paused: Option<tokio_util::sync::CancellationToken>,
+    #[serde(default)]
+    pub backend: DelegateBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -903,7 +941,11 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         emit_report(&cached, format, max_stdout_bytes);
         return cached.exit_code;
     }
-    let result = if opts.managed.is_some() {
+    let result = if opts.backend == DelegateBackend::Api {
+        Box::pin(api_worker::execute_api_delegate(opts))
+            .await
+            .map(Some)
+    } else if opts.managed.is_some() {
         Box::pin(worker::run_managed(opts)).await
     } else {
         Box::pin(execute_with_model_failover(opts)).await.map(Some)

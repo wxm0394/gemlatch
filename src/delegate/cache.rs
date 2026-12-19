@@ -266,6 +266,11 @@ mod tests {
             launch_stagger_ms: 0,
             cancel_token: None,
             dispatch_paused: None,
+            backend: crate::delegate::DelegateBackend::Cdp,
+            api_base: None,
+            api_model: None,
+            escalate_model: None,
+            max_turns: None,
         }
     }
 

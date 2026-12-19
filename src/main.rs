@@ -282,6 +282,7 @@ async fn main() {
                         })
                         .saturating_add(60),
                     worker_pid: (!args.detach).then(std::process::id),
+                    branch_name: None,
                 }
             });
             let launch_stagger_ms = if args.concurrent {
@@ -355,6 +356,14 @@ async fn main() {
                 launch_stagger_ms,
                 cancel_token: None,
                 dispatch_paused: None,
+                backend: gemlatch::delegate::parse_backend(
+                    args.backend,
+                    std::env::var("GEMLATCH_BACKEND").ok().as_deref(),
+                ),
+                api_base: args.api_base,
+                api_model: args.api_model,
+                escalate_model: args.escalate_model,
+                max_turns: args.max_turns,
             }))
             .await;
             std::process::exit(code);
@@ -386,6 +395,11 @@ async fn main() {
                 report_path: args.report_path,
                 format,
                 selectors_path: args.selectors,
+                backend: args.backend,
+                api_base: args.api_base,
+                api_model: args.api_model,
+                escalate_model: args.escalate_model,
+                max_turns: args.max_turns,
             }))
             .await;
             std::process::exit(code);

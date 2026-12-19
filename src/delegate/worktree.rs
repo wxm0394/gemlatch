@@ -98,7 +98,18 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     lease.isolation = Some(Isolation {
         repo_root,
         worktree_path,
-        branch: format!("gemlatch/{id}"),
+        branch: request
+            .branch_name
+            .as_deref()
+            .filter(|b| {
+                !b.is_empty()
+                    && b.len() <= 200
+                    && !b.starts_with('-')
+                    && !b.contains("..")
+                    && !b.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("gemlatch/{id}")),
         base,
         export_patch_only: request.export_patch_only,
         cargo_target_dir,

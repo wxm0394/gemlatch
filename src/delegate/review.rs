@@ -274,6 +274,11 @@ pub(super) async fn run_cross_review(
         launch_stagger_ms: 0,
         cancel_token: primary_opts.cancel_token.clone(),
         dispatch_paused: primary_opts.dispatch_paused.clone(),
+        backend: super::DelegateBackend::Cdp,
+        api_base: None,
+        api_model: None,
+        escalate_model: None,
+        max_turns: None,
     };
 
     match Box::pin(execute_delegate_internal(review_opts)).await {

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
-use gemlatch::delegate::TaskReasoning;
+use gemlatch::delegate::{DelegateBackend, TaskReasoning};
 use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleMode, RuleScope};
 use gemlatch::task_bus::{
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
@@ -366,6 +366,21 @@ pub(super) struct DelegateArgs {
     /// Exit with code 14 if cross-review finds BLOCKER or CHANGES_REQUESTED.
     #[arg(long)]
     pub(super) fail_on_review_blocker: bool,
+    /// Execution backend: 'cdp' (Chrome/Brave Gemini Web, default) or 'api' (headless OpenAI-compatible Switchyard API worker).
+    #[arg(long, value_enum)]
+    pub(super) backend: Option<DelegateBackend>,
+    /// OpenAI-compatible API base URL for --backend api (env SWITCHYARD_URL, default http://127.0.0.1:3000/v1).
+    #[arg(long)]
+    pub(super) api_base: Option<String>,
+    /// Model or Switchyard alias for --backend api (env SWITCHYARD_API_MODEL, default free_route).
+    #[arg(long)]
+    pub(super) api_model: Option<String>,
+    /// Escalation model alias used automatically after 2 consecutive acceptance failures or dead-loop circuit break (env SWITCHYARD_ESCALATE_MODEL).
+    #[arg(long)]
+    pub(super) escalate_model: Option<String>,
+    /// Maximum tool-calling turns for --backend api (default 25).
+    #[arg(long)]
+    pub(super) max_turns: Option<usize>,
 }
 
 #[derive(Args)]
@@ -421,6 +436,21 @@ pub(super) struct DelegateBatchArgs {
     /// Optional TOML file overriding built-in Gemini Web DOM selectors.
     #[arg(long)]
     pub(super) selectors: Option<PathBuf>,
+    /// Default execution backend for batch tasks: 'cdp' (default) or 'api' (Switchyard headless worker).
+    #[arg(long, value_enum)]
+    pub(super) backend: Option<DelegateBackend>,
+    /// Default OpenAI-compatible API base URL for API backend tasks (env SWITCHYARD_URL).
+    #[arg(long)]
+    pub(super) api_base: Option<String>,
+    /// Default model or Switchyard alias for API backend tasks (env SWITCHYARD_API_MODEL, default free_route).
+    #[arg(long)]
+    pub(super) api_model: Option<String>,
+    /// Default escalation model alias for API backend tasks (env SWITCHYARD_ESCALATE_MODEL).
+    #[arg(long)]
+    pub(super) escalate_model: Option<String>,
+    /// Default maximum tool-calling turns for API backend tasks (default 25).
+    #[arg(long)]
+    pub(super) max_turns: Option<usize>,
 }
 
 #[derive(Subcommand)]
