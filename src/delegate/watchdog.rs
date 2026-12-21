@@ -1192,7 +1192,7 @@ impl DelegatePage<'_> {
             let page_complete = probe.ready_state.is_empty() || probe.ready_state == "complete";
             let page_interactive = probe.ready_state == "interactive";
 
-            if probe.input_ready && fresh_chat_ok {
+            if probe.input_ready && fresh_chat_ok && !probe.generating {
                 if page_complete {
                     if gates_mounted {
                         let baseline = ReplyBaseline::from(&probe);
@@ -1230,10 +1230,11 @@ impl DelegatePage<'_> {
                 return Err(StartError::Delegate(DelegateError::new(
                     DelegateErrorKind::CdpUnavailable,
                     format!(
-                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
+                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, generating={}, ui_mode={:?}, web_model={:?}, url={:?})",
                         ready_timeout.as_secs(),
                         probe.ready_state,
                         probe.input_ready,
+                        probe.generating,
                         probe.ui_mode,
                         probe.web_model,
                         probe.url
@@ -2412,6 +2413,12 @@ fn looks_like_gemini_web_error(text: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     lower.contains("i seem to be encountering an error")
+        || lower.contains("i'm having a hard time fulfilling your request")
+        || lower.contains("i am having a hard time fulfilling your request")
+        || lower.contains("i'm having trouble fulfilling your request")
+        || lower.contains("i am having trouble fulfilling your request")
+        || lower.contains("too many requests")
+        || lower.contains("temporarily unavailable")
         || lower == "something went wrong"
         || lower.starts_with("something went wrong.")
         || lower.starts_with("something went wrong,")
@@ -2422,6 +2429,8 @@ fn looks_like_gemini_web_error(text: &str) -> bool {
         || lower.starts_with("出错了，请稍后重试")
         || lower.starts_with("出错了,请稍后重试")
         || lower.starts_with("生成回答时出错")
+        || lower.starts_with("暂时无法")
+        || lower.starts_with("请求过于频繁")
 }
 
 fn nudge_prompt_for_reply(task_id: &str, reply_preview: &str) -> String {
@@ -2732,7 +2741,10 @@ mod tests {
     #[test]
     fn gemini_web_error_is_classified_as_failed_not_needs_input() {
         let err_reply = "I seem to be encountering an error. Can I try something else for you?";
+        let hard_time_reply =
+            "I'm having a hard time fulfilling your request. Can I help you with something else instead?";
         assert!(looks_like_gemini_web_error(err_reply));
+        assert!(looks_like_gemini_web_error(hard_time_reply));
         assert!(looks_like_gemini_web_error("Something went wrong. Please try again."));
         assert!(looks_like_gemini_web_error("出了点问题，请稍后重试。"));
         assert!(!looks_like_gemini_web_error(
@@ -2747,6 +2759,11 @@ mod tests {
         assert_eq!(classified.status, TaskStatus::Failed);
         assert!(classified.questions.is_empty());
         assert_eq!(classified.blockers, vec![err_reply]);
+
+        let classified_ht = classify_fallback_reply(Some(hard_time_reply), hard_time_reply, "");
+        assert_eq!(classified_ht.status, TaskStatus::Failed);
+        assert!(classified_ht.questions.is_empty());
+        assert_eq!(classified_ht.blockers, vec![hard_time_reply]);
 
         let question = "Should I keep the existing database schema?";
         let classified_q = classify_fallback_reply(Some(question), question, "");
