@@ -35,8 +35,8 @@ use super::session::{
     save_session_for_task, select_or_open_leased_tab,
 };
 use super::{
-    DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
-    exit_reason_for_code,
+    DelegateError, DelegateErrorKind, DelegateOptions, EXIT_FAILED, EXIT_NEEDS_HUMAN,
+    EXIT_REVIEW_REJECTED, exit_reason_for_code,
 };
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
@@ -660,12 +660,26 @@ pub(super) async fn prepare_delegate(
     } else {
         "new"
     };
+    let use_local_acceptance = should_run_acceptance_locally(
+        &opts.acceptance_commands,
+        std::env::var("GEMLATCH_LOCAL_ACCEPTANCE").ok().as_deref(),
+    );
+    let mut submitted_acceptance_criteria = opts.acceptance_criteria.clone();
+    let gateway_acceptance_commands: &[String] = if use_local_acceptance {
+        submitted_acceptance_criteria.push(format!(
+            "Host Watchdog will run these acceptance commands locally after report_task_done (do not block inside report_task_done): {}",
+            opts.acceptance_commands.join(" && ")
+        ));
+        &[]
+    } else {
+        &opts.acceptance_commands
+    };
     let mut submit_payload = json!({
         "prompt": opts.prompt,
         "mode": mode,
         "constraints": opts.constraints,
-        "acceptance_criteria": opts.acceptance_criteria,
-        "acceptance_commands": opts.acceptance_commands,
+        "acceptance_criteria": submitted_acceptance_criteria,
+        "acceptance_commands": gateway_acceptance_commands,
         "acceptance_cwd": opts.acceptance_cwd,
         "acceptance_timeout_sec": opts.acceptance_timeout_sec,
         "max_acceptance_retries": opts.max_acceptance_retries,
@@ -1095,6 +1109,37 @@ pub(super) async fn execute_prepared(
     report.metrics.cdp_dispatch_wait_ms = cdp_dispatch_wait_ms;
     report.metrics.generation_ms =
         generation_elapsed_ms.saturating_sub(report.metrics.acceptance_ms);
+    let use_local_acceptance = should_run_acceptance_locally(
+        &opts.acceptance_commands,
+        std::env::var("GEMLATCH_LOCAL_ACCEPTANCE").ok().as_deref(),
+    );
+    if use_local_acceptance && report.status == TaskStatus::Completed {
+        eprintln!(
+            "gemlatch: running {} acceptance command(s) locally in Watchdog (GEMLATCH_LOCAL_ACCEPTANCE=1)...",
+            opts.acceptance_commands.len()
+        );
+        let local_res = run_local_acceptance_commands(&opts, workspace_root.as_deref()).await;
+        report.acceptance_attempts = 1;
+        report.metrics.acceptance_ms = local_res.duration_ms;
+        report.acceptance_summary = local_res.summary_lines;
+        if local_res.all_passed {
+            report.acceptance_passed = Some(true);
+        } else {
+            report.acceptance_passed = Some(false);
+            report.status = TaskStatus::Failed;
+            report.exit_code = EXIT_FAILED;
+            report.exit_reason = exit_reason_for_code(EXIT_FAILED).to_owned();
+            report.blockers.extend(local_res.blockers);
+            if !report.summary.is_empty() {
+                report.summary = format!(
+                    "Local Watchdog acceptance failed after agent completion. Agent summary: {}",
+                    report.summary
+                );
+            } else {
+                report.summary = "Local Watchdog acceptance failed.".to_owned();
+            }
+        }
+    }
     report.metrics.total_ms = started.elapsed().as_millis() as u64;
     update_persisted_full_report(&mut report);
 
@@ -2478,6 +2523,122 @@ fn classify_fallback_reply(
     }
 }
 
+fn local_acceptance_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+    )
+}
+
+fn should_run_acceptance_locally(commands: &[String], env_val: Option<&str>) -> bool {
+    local_acceptance_enabled(env_val)
+        && !commands.is_empty()
+        && !commands
+            .iter()
+            .any(|cmd| cmd.trim_start().starts_with("preset:"))
+}
+
+struct LocalAcceptanceOutcome {
+    all_passed: bool,
+    duration_ms: u64,
+    summary_lines: Vec<String>,
+    blockers: Vec<String>,
+}
+
+fn resolve_local_acceptance_cwd(
+    workspace_root: Option<&Path>,
+    acceptance_cwd: Option<&str>,
+) -> Option<PathBuf> {
+    match (workspace_root, acceptance_cwd) {
+        (Some(root), Some(sub)) if !sub.trim().is_empty() => {
+            let p = Path::new(sub);
+            if p.is_absolute() {
+                Some(p.to_path_buf())
+            } else {
+                Some(root.join(p))
+            }
+        }
+        (Some(root), _) => Some(root.to_path_buf()),
+        (None, Some(sub)) if !sub.trim().is_empty() => Some(PathBuf::from(sub)),
+        (None, _) => None,
+    }
+}
+
+async fn run_local_acceptance_commands(
+    opts: &DelegateOptions,
+    workspace_root: Option<&Path>,
+) -> LocalAcceptanceOutcome {
+    let started = Instant::now();
+    let timeout = Duration::from_secs(opts.acceptance_timeout_sec.clamp(1, 600));
+    let cwd = resolve_local_acceptance_cwd(workspace_root, opts.acceptance_cwd.as_deref());
+    let mut all_passed = true;
+    let mut summary_lines = Vec::with_capacity(opts.acceptance_commands.len());
+    let mut blockers = Vec::new();
+
+    for cmd_str in &opts.acceptance_commands {
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", cmd_str]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", cmd_str]);
+            c
+        };
+        if let Some(ref dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.kill_on_drop(true);
+        let cmd_started = Instant::now();
+        match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(out)) => {
+                let elapsed = cmd_started.elapsed().as_millis() as u64;
+                let code = out.status.code();
+                if out.status.success() {
+                    summary_lines.push(format!("[PASS] ({elapsed}ms) {cmd_str}"));
+                } else {
+                    all_passed = false;
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    let tail = crate::compact::compact_command_output(&combined, 2048).text;
+                    let line = format!("[FAIL exit={code:?}] ({elapsed}ms) {cmd_str}");
+                    summary_lines.push(line.clone());
+                    blockers.push(if tail.trim().is_empty() {
+                        line
+                    } else {
+                        format!("{line}\n{tail}")
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                all_passed = false;
+                let line = format!("[ERROR] {cmd_str}: {err}");
+                summary_lines.push(line.clone());
+                blockers.push(line);
+            }
+            Err(_) => {
+                all_passed = false;
+                let line = format!("[TIMEOUT >{}s] {cmd_str}", timeout.as_secs());
+                summary_lines.push(line.clone());
+                blockers.push(line);
+            }
+        }
+    }
+
+    LocalAcceptanceOutcome {
+        all_passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        summary_lines,
+        blockers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2792,5 +2953,41 @@ mod tests {
     fn interactive_ready_streak_waits_longer_before_model_mounts() {
         assert_eq!(interactive_ready_required_streak(false), 25);
         assert_eq!(interactive_ready_required_streak(true), 8);
+    }
+
+    #[test]
+    fn local_acceptance_enabled_and_preset_guard() {
+        for v in ["1", "true", "TRUE", "TrUe"] {
+            assert!(local_acceptance_enabled(Some(v)), "{v}");
+        }
+        assert!(!local_acceptance_enabled(Some("0")));
+        assert!(!local_acceptance_enabled(None));
+
+        let empty: Vec<String> = Vec::new();
+        assert!(!should_run_acceptance_locally(&empty, Some("1")));
+
+        let shell_cmds = vec!["python3 build.py".to_owned()];
+        assert!(should_run_acceptance_locally(&shell_cmds, Some("1")));
+        assert!(!should_run_acceptance_locally(&shell_cmds, None));
+
+        let preset_cmds = vec!["preset:cargo_test".to_owned()];
+        assert!(!should_run_acceptance_locally(&preset_cmds, Some("1")));
+    }
+
+    #[test]
+    fn resolve_local_acceptance_cwd_handles_relative_and_absolute() {
+        let root = Path::new("/tmp/workspace");
+        assert_eq!(
+            resolve_local_acceptance_cwd(Some(root), None),
+            Some(PathBuf::from("/tmp/workspace"))
+        );
+        assert_eq!(
+            resolve_local_acceptance_cwd(Some(root), Some("sub/dir")),
+            Some(PathBuf::from("/tmp/workspace/sub/dir"))
+        );
+        assert_eq!(
+            resolve_local_acceptance_cwd(Some(root), Some("/abs/dir")),
+            Some(PathBuf::from("/abs/dir"))
+        );
     }
 }
