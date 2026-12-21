@@ -2192,6 +2192,13 @@ async fn watchdog_loop(
         }
 
         if page.opts.nudge_once && nudge_deadline.is_none() {
+            let full_reply = page.capture_reply(fallback).await;
+            if looks_like_tool_call_limit(&full_reply)
+                || looks_like_mcp_disconnected(&full_reply)
+            {
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(finish_with_fallback(&page, envelope, fallback).await);
+            }
             stability.reset_idle();
             nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
             let nudge = nudge_prompt_for_reply(page.task_id, fallback);
@@ -2479,6 +2486,41 @@ struct FallbackClassification {
     blockers: Vec<String>,
 }
 
+fn looks_like_tool_call_limit(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("hit the tool-call limit")
+        || lower.contains("reached the tool-call limit")
+        || lower.contains("tool-call limit")
+        || lower.contains("tool call limit")
+        || lower.contains("blocked by tool-call limit")
+        || trimmed.contains("工具调用次数已达上限")
+        || trimmed.contains("工具调用已达上限")
+        || trimmed.contains("调用次数已达上限")
+        || trimmed.contains("本轮工具调用次数已达")
+}
+
+fn looks_like_mcp_disconnected(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mentions_gemlatch_or_report = lower.contains("gemlatch")
+        || lower.contains("report_task_done")
+        || lower.contains("mcp server");
+    let mentions_unavailable = lower.contains("is not available in this session")
+        || lower.contains("not available in this session")
+        || lower.contains("tool is not available")
+        || lower.contains("server is connected")
+        || trimmed.contains("当前会话中不可用")
+        || trimmed.contains("工具在此会话中不可用");
+    mentions_gemlatch_or_report && mentions_unavailable
+}
+
 fn looks_like_gemini_web_error(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.len() > 240 {
@@ -2528,6 +2570,22 @@ fn classify_fallback_reply(
             summary: "Gemini Web returned a transient backend error before calling report_task_done; see web_reply_excerpt and git_diff_stat.",
             questions: vec![],
             blockers: vec![effective.to_owned()],
+        };
+    }
+    if looks_like_tool_call_limit(effective) {
+        return FallbackClassification {
+            status: TaskStatus::Failed,
+            summary: "Gemini Web hit its per-turn tool-call limit before calling report_task_done; inspect partial edits and run remaining steps or split the task.",
+            questions: vec![],
+            blockers: vec!["Gemini Web hit per-turn tool-call limit before calling report_task_done.".to_owned()],
+        };
+    }
+    if looks_like_mcp_disconnected(effective) {
+        return FallbackClassification {
+            status: TaskStatus::Failed,
+            summary: "Gemini Web dropped the GemLatch MCP tool context in this session before calling report_task_done; re-dispatch in a new chat.",
+            questions: vec![],
+            blockers: vec!["GemLatch MCP tools were reported unavailable in this Gemini Web session.".to_owned()],
         };
     }
 
@@ -2687,7 +2745,8 @@ mod tests {
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
         TaskStatus, auto_allow_readonly_enabled, classify_fallback_reply, desktop_notify_disabled,
         interactive_ready_required_streak, local_acceptance_enabled, looks_like_gemini_web_error,
-        nudge_prompt_for_reply, resolve_local_acceptance_cwd, should_run_acceptance_locally,
+        looks_like_mcp_disconnected, looks_like_tool_call_limit, nudge_prompt_for_reply,
+        resolve_local_acceptance_cwd, should_run_acceptance_locally,
     };
 
     #[test]
@@ -3043,5 +3102,31 @@ mod tests {
             assert!(!auto_allow_readonly_enabled(Some(v)), "{v}");
         }
         assert!(!auto_allow_readonly_enabled(None));
+    }
+
+    #[test]
+    fn tool_call_limit_and_mcp_session_drop_classify_as_failed() {
+        let zh_limit = format!(
+            "已完成全部代码修改。由于本轮工具调用次数已达上限，尚未执行 assemble。{}",
+            "x".repeat(400)
+        );
+        assert!(looks_like_tool_call_limit(&zh_limit));
+        let en_limit = "I read the spec, but hit the tool-call limit before calling report_task_done.";
+        assert!(looks_like_tool_call_limit(en_limit));
+        assert!(!looks_like_tool_call_limit("All checks passed and edits are complete."));
+
+        let c_limit = classify_fallback_reply(Some(&zh_limit), &zh_limit, "");
+        assert_eq!(c_limit.status, TaskStatus::Failed);
+        assert!(c_limit.summary.contains("tool-call limit"));
+
+        let dropped = "The report_task_done tool (from gemlatch) is not available in this session, so I cannot mark task_123 as done.";
+        assert!(looks_like_mcp_disconnected(dropped));
+        assert!(!looks_like_mcp_disconnected(
+            "This optional plugin is not available in this session."
+        ));
+
+        let c_drop = classify_fallback_reply(Some(dropped), dropped, "");
+        assert_eq!(c_drop.status, TaskStatus::Failed);
+        assert!(c_drop.summary.contains("MCP tool context"));
     }
 }
