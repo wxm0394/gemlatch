@@ -733,15 +733,24 @@ impl McpServer {
                 } => output,
             }
         }).await;
-        let tool_output = match output {
+        let mut tool_output = match output {
             Ok(res) => res?,
             Err(error) => ToolOutput::failure(
                 &format!("{error}; inspect workspace_snapshot before retrying a mutation"),
                 uses_json,
             ),
         };
+        let finished_task_id = heartbeat.as_ref().and_then(|hb| hb.task_id.clone());
         if let Some(hb) = heartbeat {
             hb.finish(!tool_output.is_error);
+        }
+        if !is_delegate_tool
+            && let Some(tid) = finished_task_id.as_deref()
+            && let Some(bus) = &tool_bus
+            && let Ok(snap) = bus.get_task(tid)
+            && let Some(hint) = tool_budget_hint(snap.mcp_heartbeat.total_calls_for_task)
+        {
+            tool_output.content.push(ContentBlock::text(hint));
         }
         if is_report_done
             && let Some(tid) = requested_task_id.as_deref()
@@ -1330,5 +1339,35 @@ impl AgentTools {
 
     pub fn root(&self) -> &Path {
         self.sandbox.root()
+    }
+}
+
+fn tool_budget_hint(calls: u64) -> Option<String> {
+    // Gemini Web enforces a per-turn tool-call ceiling (~35-36 calls).
+    // Surface a compact wrap-up hint at milestone 24 and on every call >= 28.
+    if calls == 24 || calls >= 28 {
+        Some(format!(
+            "[GemLatch budget notice: {calls} tool calls used in this task. Gemini Web enforces a per-turn tool-call limit (~35 calls). Batch remaining edits, avoid redundant reads, and call report_task_done soon.]"
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::tool_budget_hint;
+
+    #[test]
+    fn tool_budget_hint_triggers_at_milestones_and_high_usage() {
+        assert!(tool_budget_hint(0).is_none());
+        assert!(tool_budget_hint(23).is_none());
+        let h24 = tool_budget_hint(24).expect("hint at 24");
+        assert!(h24.contains("24 tool calls"));
+        assert!(h24.contains("report_task_done"));
+        assert!(tool_budget_hint(25).is_none());
+        assert!(tool_budget_hint(27).is_none());
+        assert!(tool_budget_hint(28).is_some());
+        assert!(tool_budget_hint(35).is_some());
     }
 }
