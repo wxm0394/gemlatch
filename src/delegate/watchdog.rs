@@ -2681,10 +2681,13 @@ async fn run_local_acceptance_commands(
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
-        TaskStatus, classify_fallback_reply, desktop_notify_disabled,
-        interactive_ready_required_streak, looks_like_gemini_web_error, nudge_prompt_for_reply,
+        TaskStatus, auto_allow_readonly_enabled, classify_fallback_reply, desktop_notify_disabled,
+        interactive_ready_required_streak, local_acceptance_enabled, looks_like_gemini_web_error,
+        nudge_prompt_for_reply, resolve_local_acceptance_cwd, should_run_acceptance_locally,
     };
 
     #[test]
