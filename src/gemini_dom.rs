@@ -444,6 +444,135 @@ pub(crate) async fn probe_unblocked_page(
     Ok(probe)
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn normalize_tool_name(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”' | '「' | '」'));
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_underscore = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if ch == '_' || ch == '-' || ch.is_ascii_whitespace() {
+            if !out.is_empty() && !prev_underscore {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            return String::new();
+        }
+    }
+    if out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+pub(crate) fn extract_approval_tool_name(card_text: &str) -> Option<String> {
+    for line in card_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "tool:")
+            .or_else(|| trimmed.strip_prefix("工具："))
+            .or_else(|| trimmed.strip_prefix("工具:"))
+        {
+            let normalized = normalize_tool_name(rest);
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
+    }
+    let lower = card_text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("let gemini use ") {
+        let after = &card_text[pos + "let gemini use ".len()..];
+        if let Some(first_quote) = after.find('"') {
+            let rest = &after[first_quote + 1..];
+            if let Some(end_quote) = rest.find('"') {
+                let normalized = normalize_tool_name(&rest[..end_quote]);
+                if !normalized.is_empty() {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_approval_task_id(card_text: &str) -> Option<String> {
+    for line in card_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "task_id:") {
+            let val = rest
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn is_readonly_auto_allow_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "get_pending_task"
+            | "workspace_snapshot"
+            | "code_outline"
+            | "code_search"
+            | "batch_read"
+            | "git_diff"
+    )
+}
+
+pub(crate) async fn try_auto_allow_readonly_card(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_task_id: Option<&str>,
+) -> Result<Option<String>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.approval_button).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {PROBE_HELPERS}
+            return inspectVisibleApprovalCard(document, {sel_json}, isVis);
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    if !val.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Ok(None);
+    }
+    let card_text = val.get("card_text").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(tool) = extract_approval_tool_name(card_text) else {
+        return Ok(None);
+    };
+    if !is_readonly_auto_allow_tool(&tool) {
+        return Ok(None);
+    }
+    if let (Some(expected), Some(actual)) = (expected_task_id, extract_approval_task_id(card_text))
+        && actual != expected
+    {
+        return Ok(None);
+    }
+    let (Some(x), Some(y)) = (
+        val.get("x").and_then(|v| v.as_f64()),
+        val.get("y").and_then(|v| v.as_f64()),
+    ) else {
+        return Ok(None);
+    };
+    cdp.mouse_click(x, y).await?;
+    Ok(Some(tool))
+}
+
 pub async fn read_last_reply(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -1978,5 +2107,43 @@ attachment_preview = [".my-preview"]
             empty_err.to_string(),
             "Gemini Web could not confirm selection of @MY (stage=menu_not_found)"
         );
+    }
+
+    #[test]
+    fn approval_card_readonly_tool_extraction_and_allowlist() {
+        let readonly_card = "Gemlatch\n\nLet Gemini use \"code search\" from Gemlatch\n\nTool: code search\n\nsubpath: src\ntask_id: task_20261221_041440_dd6912\nDeny\nAllow";
+        let tool = extract_approval_tool_name(readonly_card).expect("tool extracted");
+        assert_eq!(tool, "code_search");
+        assert!(is_readonly_auto_allow_tool(&tool));
+        assert_eq!(
+            extract_approval_task_id(readonly_card).as_deref(),
+            Some("task_20261221_041440_dd6912")
+        );
+
+        let fallback_card = "Gemlatch\nLet Gemini use \"Batch Read\" from Gemlatch\nDeny\nAllow";
+        assert_eq!(
+            extract_approval_tool_name(fallback_card).as_deref(),
+            Some("batch_read")
+        );
+        assert!(is_readonly_auto_allow_tool("batch_read"));
+        assert!(is_readonly_auto_allow_tool("get_pending_task"));
+        assert!(is_readonly_auto_allow_tool("workspace_snapshot"));
+        assert!(is_readonly_auto_allow_tool("code_outline"));
+        assert!(is_readonly_auto_allow_tool("git_diff"));
+
+        for blocked in [
+            "Tool: scoped exec",
+            "Tool: safe patch",
+            "Tool: shell_exec",
+            "Tool: rollback_last",
+            "Tool: report_task_done",
+            "Tool: batch_submit",
+        ] {
+            let parsed = extract_approval_tool_name(blocked).expect("parsed");
+            assert!(!is_readonly_auto_allow_tool(&parsed), "must not allow {parsed}");
+        }
+
+        assert_eq!(extract_approval_tool_name("Deny\nAllow"), None);
+        assert_eq!(extract_approval_tool_name("Tool: code search; rm -rf /"), None);
     }
 }

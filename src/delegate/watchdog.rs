@@ -1784,6 +1784,7 @@ async fn watchdog_loop(
     let mut nudge_deadline: Option<Instant> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut round_deadline = deadline.execution;
+    let mut consecutive_auto_allows: u32 = 0;
 
     loop {
         let iter_started = Instant::now();
@@ -1876,12 +1877,39 @@ async fn watchdog_loop(
             }
         };
         let (wait_res, probe_res) = match round {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                consecutive_auto_allows = 0;
+                pair
+            }
             Err((block, probe)) => {
                 if probe.web_model.is_some() {
                     page.web_meta.web_model = probe.web_model.clone();
                 }
                 page.observe_chat_url(&probe.url, session, last_saved_url);
+                if matches!(block, HumanBlock::ApprovalCard)
+                    && auto_allow_readonly_from_env()
+                    && consecutive_auto_allows < 3
+                {
+                    if let Ok(Ok(Some(tool))) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        crate::gemini_dom::try_auto_allow_readonly_card(
+                            &page.cdp,
+                            page.selectors,
+                            Some(page.task_id),
+                        ),
+                    )
+                    .await
+                    {
+                        consecutive_auto_allows += 1;
+                        eprintln!(
+                            "[GemLatch] Auto-allowed read-only tool '{tool}' (GEMLATCH_AUTO_ALLOW_READONLY=1); resuming task {}...",
+                            page.task_id
+                        );
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        stability.reset_idle();
+                        continue;
+                    }
+                }
                 if matches!(block, HumanBlock::ApprovalCard) && page.opts.wait_for_approval {
                     let wait_sec = page.opts.approval_timeout_sec.max(5);
                     eprintln!(
@@ -2530,6 +2558,18 @@ fn local_acceptance_enabled(raw: Option<&str>) -> bool {
     )
 }
 
+fn auto_allow_readonly_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+    )
+}
+
+fn auto_allow_readonly_from_env() -> bool {
+    let env_val = std::env::var("GEMLATCH_AUTO_ALLOW_READONLY").ok();
+    auto_allow_readonly_enabled(env_val.as_deref())
+}
+
 fn should_run_acceptance_locally(commands: &[String], env_val: Option<&str>) -> bool {
     local_acceptance_enabled(env_val)
         && !commands.is_empty()
@@ -2989,5 +3029,16 @@ mod tests {
             resolve_local_acceptance_cwd(Some(root), Some("/abs/dir")),
             Some(PathBuf::from("/abs/dir"))
         );
+    }
+
+    #[test]
+    fn auto_allow_readonly_env_flag_is_fail_closed() {
+        for v in ["1", "true", "TRUE", "TrUe"] {
+            assert!(auto_allow_readonly_enabled(Some(v)), "{v}");
+        }
+        for v in ["0", "false", "", "yes"] {
+            assert!(!auto_allow_readonly_enabled(Some(v)), "{v}");
+        }
+        assert!(!auto_allow_readonly_enabled(None));
     }
 }
