@@ -39,10 +39,10 @@ type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
 #[cfg(windows)]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with code_context (for deterministic symbols/matches/fragments in one call), workspace_snapshot, or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 #[cfg(not(windows))]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with code_context (for deterministic symbols/matches/fragments in one call), workspace_snapshot, or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
 
@@ -121,6 +121,12 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
                 true,
             ),
+            definition::<CodeContextArgs>(
+                "code_context",
+                "Deterministic read-only evidence in one call. Supply explicit anchors with patterns (regex), symbols, and/or paths (optionally path:start-end or path#symbol); natural-language queries are rejected. Returns compact workspace/symbol/match evidence by default, inline fragments only when requested or symbol hits converge, and versioned JSON with provenance, strict max_bytes budgeting, and a request-bound continuation cursor.",
+                true,
+            )
+            .with_raw_output_schema(Arc::new(code_context_output_schema())),
             definition::<BatchReadArgs>(
                 "batch_read",
                 "Read up to 8 targeted file fragments with 1-based inclusive line ranges. Default 96 KiB (configurable); truncation preserves complete lines and ends with BATCH_READ_TRUNCATION JSON listing every unread path, last_output_line and remaining_start_line/remaining_end_line for exact continuation.",
@@ -275,6 +281,36 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             .collect();
     }
     tools
+}
+
+fn code_context_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "required": ["schema_version", "workspace", "sections", "omitted", "truncated", "next_cursor"],
+        "properties": {
+            "schema_version": { "const": 1 },
+            "workspace": { "type": "object" },
+            "sections": { "type": "array", "items": { "type": "object" } },
+            "omitted": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "reason"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "reason": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "truncated": { "type": "boolean" },
+            "next_cursor": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+    })
+    .as_object()
+    .expect("code_context output schema is an object")
+    .clone()
 }
 
 /// Every stateless HTTP request shares the same workspace, mutation lock and guard.
@@ -563,7 +599,7 @@ impl McpServer {
         let is_shell = request.name == "shell_exec";
         let uses_json = matches!(
             request.name.as_ref(),
-            "shell_exec" | "get_pending_task" | "report_task_done"
+            "code_context" | "shell_exec" | "get_pending_task" | "report_task_done"
         );
         let requested_task_id = if let Some(args) = request.arguments.as_mut() {
             match args.get("task_id") {
@@ -892,6 +928,10 @@ async fn dispatch_tool(
         "code_search" => {
             text_output(core.bounded_text(core.code_search_inner(arguments(args)?, &cancel)))
         }
+        "code_context" => ToolOutput::json(
+            core.bounded_text(core.code_context_inner(arguments(args)?, &cancel))
+                .text,
+        ),
         "batch_read" => {
             text_output(core.bounded_text(core.batch_read_inner(arguments(args)?, &cancel)))
         }

@@ -1,6 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,10 +10,12 @@ use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContex
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
 use rmcp::model::ContentBlock;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::args::{
-    BatchReadArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs, WorkspaceSnapshotArgs,
+    BatchReadArgs, CodeContextArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs,
+    WorkspaceSnapshotArgs,
 };
 use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk};
 use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
@@ -22,6 +25,11 @@ use crate::sandbox::{ReadablePath, strip_verbatim_prefix};
 
 const DEFAULT_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const CONTEXT_SYMBOL_FILES: usize = 256;
+const CONTEXT_MATCH_FILES: usize = 1024;
+const CONTEXT_RESULT_LIMIT: usize = 512;
+const CONTEXT_SCAN_BYTES: usize = 64 * 1024 * 1024;
+const CONTEXT_SOURCE_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 impl AgentTools {
     pub async fn workspace_snapshot(&self, args: WorkspaceSnapshotArgs) -> String {
@@ -534,6 +542,598 @@ impl AgentTools {
         })
     }
 
+    pub fn code_context(&self, args: CodeContextArgs) -> String {
+        self.bounded_text(self.code_context_inner(args, &CancellationToken::new()))
+            .text
+    }
+
+    pub(super) fn code_context_inner(
+        &self,
+        args: CodeContextArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<ToolText> {
+        let CodeContextArgs {
+            patterns,
+            symbols,
+            paths,
+            subpath,
+            include,
+            max_bytes,
+            cursor,
+        } = args;
+        let max_bytes = max_bytes.unwrap_or(24 * 1024);
+        if !(512..=self.response_bytes).contains(&max_bytes) {
+            return Err(problem(format!(
+                "max_bytes must be between 512 and {}",
+                self.response_bytes
+            )));
+        }
+        let include =
+            include.unwrap_or_else(|| vec!["workspace".into(), "symbols".into(), "matches".into()]);
+        if include.iter().any(|part| {
+            !matches!(
+                part.as_str(),
+                "workspace" | "symbols" | "matches" | "fragments"
+            )
+        }) {
+            return Err(problem(
+                "include entries must be workspace, symbols, matches, or fragments",
+            ));
+        }
+
+        let patterns = patterns.unwrap_or_default();
+        if patterns.len() > 16 {
+            return Err(problem("code_context accepts at most 16 patterns"));
+        }
+        let mut compiled_patterns = Vec::with_capacity(patterns.len());
+        for pattern in &patterns {
+            if pattern.is_empty() || pattern.len() > 512 || pattern.chars().any(char::is_control) {
+                return Err(problem(
+                    "patterns entries must be 1..=512 non-control characters",
+                ));
+            }
+            compiled_patterns.push((
+                pattern.clone(),
+                Regex::new(pattern).map_err(|error| {
+                    problem(format!("invalid code_context pattern '{pattern}': {error}"))
+                })?,
+            ));
+        }
+
+        let symbols = symbols.unwrap_or_default();
+        if symbols.len() > 16 {
+            return Err(problem("code_context accepts at most 16 symbols"));
+        }
+        for symbol in &symbols {
+            if symbol.is_empty() || symbol.len() > 128 || symbol.chars().any(char::is_control) {
+                return Err(problem(
+                    "symbols entries must be 1..=128 non-control characters",
+                ));
+            }
+        }
+
+        let subpath = self.resolve_read_path(subpath.as_deref().unwrap_or("."))?;
+        let raw_paths = paths.unwrap_or_default();
+        if raw_paths.len() > 8 {
+            return Err(problem("code_context accepts at most 8 paths"));
+        }
+        let mut path_anchors = Vec::<ParsedCodeContextAnchor>::new();
+        let mut scopes = Vec::<ContextScope>::new();
+        for raw in raw_paths {
+            if raw.is_empty() || raw.len() > 512 || raw.chars().any(char::is_control) {
+                return Err(problem(
+                    "paths entries must be 1..=512 non-control characters",
+                ));
+            }
+            let (base, range, symbol) = parse_code_context_anchor(&raw)?;
+            let resolved = self.resolve_read_path(&base)?;
+            if !resolved.path.starts_with(&subpath.path) {
+                return Err(problem(format!(
+                    "path anchor '{}' is outside code_context subpath '{}'",
+                    resolved.display_path, subpath.display_path
+                )));
+            }
+            if range.is_some() && !resolved.path.is_file() {
+                return Err(problem("code_context line ranges must refer to a file"));
+            }
+            scopes.push(ContextScope {
+                root: resolved.path,
+                lines: range,
+            });
+            path_anchors.push((base, range, symbol));
+        }
+        if include
+            .iter()
+            .any(|part| matches!(part.as_str(), "symbols" | "matches" | "fragments"))
+            && patterns.is_empty()
+            && symbols.is_empty()
+            && path_anchors.is_empty()
+        {
+            return Err(problem(
+                "code_context requires at least one explicit anchor: patterns, symbols, or paths",
+            ));
+        }
+
+        if scopes.is_empty() {
+            scopes.push(ContextScope {
+                root: subpath.path.clone(),
+                lines: None,
+            });
+        }
+        let roots = scopes
+            .iter()
+            .map(|scope| &scope.root)
+            .collect::<BTreeSet<_>>();
+
+        let request_fingerprint = crate::read_output::sha256_hex(
+            serde_json::to_string(&serde_json::json!({
+                "patterns": &patterns,
+                "symbols": &symbols,
+                "subpath": &subpath.path,
+                "include": &include,
+                "paths": path_anchors.iter().map(|(path, range, symbol)| {
+                    serde_json::json!({"path": path, "range": range, "symbol": symbol})
+                }).collect::<Vec<_>>(),
+                "max_bytes": max_bytes,
+            }))
+            .expect("serializable context request")
+            .as_bytes(),
+        );
+        let (offset, expected_version) = match cursor.as_deref() {
+            None => (0, None),
+            Some(cursor) => {
+                let mut parts = cursor.split(':');
+                if parts.next() != Some("v2") || parts.next() != Some(&request_fingerprint[..16]) {
+                    return Err(problem(
+                        "code_context cursor does not match this request; restart without a cursor",
+                    ));
+                }
+                let version = parts.next().filter(|version| version.len() == 16);
+                let offset = parts.next().and_then(|offset| offset.parse::<usize>().ok());
+                let (Some(version), Some(offset), None) = (version, offset, parts.next()) else {
+                    return Err(problem("invalid code_context cursor"));
+                };
+                (offset, Some(version))
+            }
+        };
+
+        let workspace = code_context_workspace_identity(&subpath.path);
+        let mut sections = Vec::<serde_json::Value>::new();
+        let mut symbol_fragment_candidates = Vec::<(String, usize, usize)>::new();
+        let mut match_fragment_candidates = Vec::<(String, usize)>::new();
+        let mut coverage = BTreeSet::new();
+        let mut snapshot = Sha256::new();
+        // Within this request, share a bounded set of exact UTF-8 sources
+        // between symbol, match and fragment evidence. Each caller still
+        // resolves paths and applies its normal redaction rules independently.
+        let mut source_cache = BTreeMap::<PathBuf, String>::new();
+        let mut source_cache_bytes = 0usize;
+        let mut redacted = 0usize;
+        if include.iter().any(|part| part == "workspace") {
+            let (path, hits) = self
+                .redactor
+                .redact_counted(TextKind::Source, &subpath.display_path);
+            redacted += hits;
+            sections.push(serde_json::json!({
+                "kind": "workspace",
+                "path": path,
+                "base_head": workspace["base_head"],
+                "dirty": workspace["dirty"],
+                "git_available": workspace["git_available"],
+                "reason": workspace["reason"],
+            }));
+        }
+
+        if include.iter().any(|part| part == "symbols") {
+            let mut seen_paths = BTreeSet::new();
+            let mut scanned = 0usize;
+            let mut scanned_bytes = 0usize;
+            let mut symbol_count = 0usize;
+            'symbol_scan: for root in &roots {
+                for entry in walk(root, &self.sandbox).build() {
+                    if cancel.is_cancelled() {
+                        return Err(problem("execution was cancelled"));
+                    }
+                    let Ok(entry) = entry else {
+                        coverage.insert("read_error");
+                        continue;
+                    };
+                    if !entry.file_type().is_some_and(|kind| kind.is_file())
+                        || !crate::symbols::supported(entry.path())
+                        || entry.path().to_string_lossy().ends_with(".d.ts")
+                    {
+                        continue;
+                    }
+                    let Ok(resolved) = self.sandbox.resolve_existing_readable(entry.path()) else {
+                        coverage.insert("read_error");
+                        continue;
+                    };
+                    if self.redactor.is_sensitive_file(&resolved.path)
+                        || !seen_paths.insert(resolved.path.clone())
+                    {
+                        continue;
+                    }
+                    if scanned == CONTEXT_SYMBOL_FILES || scanned_bytes >= CONTEXT_SCAN_BYTES {
+                        coverage.insert("scan_limit");
+                        break 'symbol_scan;
+                    }
+                    scanned += 1;
+                    let Ok(raw) = read_text(&resolved.path) else {
+                        coverage.insert("read_error");
+                        continue;
+                    };
+                    scanned_bytes += raw.len();
+                    snapshot_context_file(&mut snapshot, "symbol", &resolved.display_path, &raw);
+                    let Some(extracted) = crate::symbols::extract(&resolved.path, &raw) else {
+                        continue;
+                    };
+                    let (safe_path, path_hits) = self
+                        .redactor
+                        .redact_counted(TextKind::Source, &resolved.display_path);
+                    redacted += path_hits;
+                    for symbol in extracted {
+                        let (start_line, end_line) = symbol.lines;
+                        let mut path_only = false;
+                        let mut symbol_match = false;
+                        let mut in_scope = false;
+                        for (i, scope) in scopes.iter().enumerate() {
+                            if !scope.contains(&resolved.path, start_line, end_line) {
+                                continue;
+                            }
+                            in_scope = true;
+                            if let Some((_, _, anchor)) = path_anchors.get(i) {
+                                if let Some(name) = anchor {
+                                    symbol_match |= crate::context_files::simple_symbol_matches(
+                                        &symbol.name,
+                                        name,
+                                    );
+                                } else if symbols.is_empty() && compiled_patterns.is_empty() {
+                                    path_only = true;
+                                }
+                            }
+                        }
+                        if !in_scope {
+                            continue;
+                        }
+                        symbol_match |= symbols.iter().any(|name| {
+                            crate::context_files::simple_symbol_matches(&symbol.name, name)
+                        });
+                        let pattern_match = compiled_patterns
+                            .iter()
+                            .find(|(_, regex)| regex.is_match(&symbol.display));
+                        if !symbol_match && pattern_match.is_none() && !path_only {
+                            continue;
+                        }
+                        if symbol_count == CONTEXT_RESULT_LIMIT {
+                            coverage.insert("symbol_limit");
+                            break 'symbol_scan;
+                        }
+                        symbol_count += 1;
+                        let reason = if symbol_match {
+                            "symbol_match".to_owned()
+                        } else if let Some((pattern, _)) = pattern_match {
+                            format!("pattern:{pattern}")
+                        } else {
+                            "path_anchor".to_owned()
+                        };
+                        let (text, text_hits) = self
+                            .redactor
+                            .redact_counted(TextKind::Source, &symbol.display);
+                        redacted += text_hits;
+                        let digest = crate::read_output::sha256_hex(
+                            format!("{start_line}:{end_line}:{}", symbol.display).as_bytes(),
+                        );
+                        sections.push(serde_json::json!({
+                            "kind": "symbol",
+                            "path": safe_path,
+                            "start_line": start_line,
+                            "end_line": end_line,
+                            "name": symbol.name,
+                            "text": text,
+                            "sha256_prefix": &digest[..16],
+                            "reason": reason,
+                        }));
+                        symbol_fragment_candidates.push((
+                            resolved.display_path.clone(),
+                            start_line,
+                            end_line,
+                        ));
+                    }
+                    if source_cache_bytes + raw.len() <= CONTEXT_SOURCE_CACHE_BYTES {
+                        source_cache_bytes += raw.len();
+                        source_cache.insert(resolved.path, raw);
+                    }
+                }
+            }
+        }
+
+        if include.iter().any(|part| part == "matches") && !compiled_patterns.is_empty() {
+            let mut seen_paths = BTreeSet::new();
+            let mut scanned = 0usize;
+            let mut scanned_bytes = 0usize;
+            let mut matched = 0usize;
+            'match_scan: for root in &roots {
+                for entry in walk(root, &self.sandbox).build() {
+                    if cancel.is_cancelled() {
+                        return Err(problem("execution was cancelled"));
+                    }
+                    let Ok(entry) = entry else {
+                        coverage.insert("read_error");
+                        continue;
+                    };
+                    if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                        continue;
+                    }
+                    let Ok(resolved) = self.sandbox.resolve_existing_readable(entry.path()) else {
+                        coverage.insert("read_error");
+                        continue;
+                    };
+                    if self.redactor.is_sensitive_file(&resolved.path)
+                        || !seen_paths.insert(resolved.path.clone())
+                    {
+                        continue;
+                    }
+                    if scanned == CONTEXT_MATCH_FILES || scanned_bytes >= CONTEXT_SCAN_BYTES {
+                        coverage.insert("scan_limit");
+                        break 'match_scan;
+                    }
+                    scanned += 1;
+                    let uncached;
+                    let raw = if let Some(raw) = source_cache.get(&resolved.path) {
+                        raw.as_str()
+                    } else {
+                        uncached = match read_lossy(&resolved.path) {
+                            Ok(Some(raw)) => raw,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                coverage.insert("read_error");
+                                continue;
+                            }
+                        };
+                        &uncached
+                    };
+                    scanned_bytes += raw.len();
+                    snapshot_context_file(&mut snapshot, "match", &resolved.display_path, raw);
+                    // Redact the whole file before searching so a single matched
+                    // line cannot expose part of a multiline secret.
+                    let (safe, hits) = self
+                        .redactor
+                        .redact_counted(text_kind_for_path(&resolved.path), raw);
+                    redacted += hits;
+                    let (path, path_hits) = self
+                        .redactor
+                        .redact_counted(TextKind::Source, &resolved.display_path);
+                    redacted += path_hits;
+                    for (index, line) in safe.lines().enumerate() {
+                        if cancel.is_cancelled() {
+                            return Err(problem("execution was cancelled"));
+                        }
+                        let line_number = index + 1;
+                        if !scopes
+                            .iter()
+                            .any(|scope| scope.contains(&resolved.path, line_number, line_number))
+                        {
+                            continue;
+                        }
+                        let Some((pattern, found)) =
+                            compiled_patterns.iter().find_map(|(pattern, regex)| {
+                                regex.find(line).map(|found| (pattern, found))
+                            })
+                        else {
+                            continue;
+                        };
+                        if matched == CONTEXT_RESULT_LIMIT {
+                            coverage.insert("match_limit");
+                            break 'match_scan;
+                        }
+                        matched += 1;
+                        let text = search_line_preview(line, Some(found));
+                        let digest = crate::read_output::sha256_hex(
+                            format!("{path}:{line_number}: {text}").as_bytes(),
+                        );
+                        sections.push(serde_json::json!({
+                            "kind": "match",
+                            "path": path,
+                            "line": line_number,
+                            "text": text,
+                            "sha256_prefix": &digest[..16],
+                            "reason": format!("pattern:{pattern}"),
+                        }));
+                        match_fragment_candidates
+                            .push((resolved.display_path.clone(), line_number));
+                    }
+                }
+            }
+        }
+
+        let explicit_fragments = include.iter().any(|part| part == "fragments");
+        let symbol_evidence = sections
+            .iter()
+            .filter(|section| section["kind"] == "symbol")
+            .count();
+        let match_evidence = sections
+            .iter()
+            .filter(|section| section["kind"] == "match")
+            .count();
+        let evidence_count = symbol_evidence.saturating_add(match_evidence);
+        let converged_fragments = !explicit_fragments
+            && coverage.is_empty()
+            && path_anchors.iter().all(|(_, range, _)| range.is_none())
+            && evidence_count > 0
+            && evidence_count <= 3;
+        if explicit_fragments || converged_fragments {
+            let mut requests = Vec::<(String, Option<(usize, usize)>, Option<String>, &str)>::new();
+            if explicit_fragments {
+                for (path, range, symbol) in &path_anchors {
+                    if range.is_some() || symbol.is_some() {
+                        requests.push((path.clone(), *range, symbol.clone(), "explicit_anchor"));
+                    } else {
+                        requests.push((path.clone(), None, None, "explicit_path"));
+                    }
+                }
+            }
+            if requests.is_empty() && symbol_fragment_candidates.len() == 1 {
+                for (path, start, end) in symbol_fragment_candidates.iter().take(1) {
+                    requests.push((
+                        path.clone(),
+                        Some((*start, *end)),
+                        None,
+                        "converged_symbol_hit",
+                    ));
+                }
+            }
+            if requests.is_empty() {
+                for (path, line) in match_fragment_candidates.iter().take(3) {
+                    requests.push((
+                        path.clone(),
+                        Some((line.saturating_sub(2).max(1), line.saturating_add(4))),
+                        None,
+                        "converged_match",
+                    ));
+                }
+            }
+            let mut seen_fragments = std::collections::BTreeSet::new();
+            for (path, range, symbol, reason) in requests {
+                if cancel.is_cancelled() {
+                    return Err(problem("execution was cancelled"));
+                }
+                let resolved = self.resolve_read_path(&path)?;
+                if !resolved.path.is_file() {
+                    continue;
+                }
+                let uncached;
+                let raw = if let Some(raw) = source_cache.get(&resolved.path) {
+                    raw.as_str()
+                } else {
+                    uncached = read_text(&resolved.path)?;
+                    &uncached
+                };
+                snapshot_context_file(&mut snapshot, "fragment", &resolved.display_path, raw);
+                let digest = crate::read_output::sha256_hex(raw.as_bytes());
+                let (safe, hits) = self
+                    .redactor
+                    .redact_counted(text_kind_for_path(&resolved.path), raw);
+                redacted += hits;
+                let lines = safe.lines().collect::<Vec<_>>();
+                let total = lines.len();
+                let (start, end) = if let Some((start, end)) = range {
+                    if start == 0 || end < start {
+                        return Err(problem("fragment ranges must be 1-based with end >= start"));
+                    }
+                    if start > total {
+                        continue;
+                    }
+                    (start, end.min(total))
+                } else if let Some(symbol) = symbol {
+                    let Some(extracted) = crate::symbols::extract(&resolved.path, raw) else {
+                        coverage.insert("symbols_unsupported");
+                        continue;
+                    };
+                    let found = match crate::context_files::unique_symbol(&extracted, &symbol) {
+                        Ok(found) => found,
+                        Err(reason) => {
+                            coverage.insert(reason);
+                            continue;
+                        }
+                    };
+                    (found.lines.0, found.lines.1.min(total))
+                } else {
+                    if total > 200 {
+                        coverage.insert("fragment_limit");
+                    }
+                    (1, total.min(200))
+                };
+                if start == 0 || end < start || end > total {
+                    continue;
+                }
+                if !seen_fragments.insert((resolved.path.clone(), start, end)) {
+                    continue;
+                }
+                let text = lines[start - 1..end].join("\n");
+                let (safe_path, path_hits) = self
+                    .redactor
+                    .redact_counted(TextKind::Source, &resolved.display_path);
+                redacted += path_hits;
+                sections.push(serde_json::json!({
+                    "kind": "fragment",
+                    "path": safe_path,
+                    "start_line": start,
+                    "end_line": end,
+                    "sha256_prefix": &digest[..16],
+                    "text": text,
+                    "reason": reason,
+                }));
+            }
+        }
+
+        // Bind the cursor to this result set and the actual bytes read,
+        // not just HEAD or a dirty flag that stays true across edits.
+        snapshot.update(serde_json::to_vec(&(&workspace, &sections, &coverage))?);
+        let version = snapshot
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        if expected_version.is_some_and(|expected| expected != &version[..16]) {
+            return Err(problem(
+                "code_context evidence changed; restart without a cursor",
+            ));
+        }
+        if offset > sections.len() {
+            return Err(problem(
+                "code_context cursor is beyond the available results",
+            ));
+        }
+        let fingerprint = format!("{}:{}", &request_fingerprint[..16], &version[..16]);
+        let mut next = offset;
+        let mut section_bytes = 0usize;
+        while next < sections.len() {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let candidate_bytes = section_bytes
+                + serde_json::to_vec(&sections[next])?.len()
+                + usize::from(next > offset);
+            // An empty array is included in the envelope size; add only its
+            // elements and separating commas.
+            let envelope = code_context_response(
+                &workspace,
+                &[],
+                &coverage,
+                next + 1,
+                sections.len(),
+                &fingerprint,
+            );
+            if serde_json::to_vec(&envelope)?.len() + candidate_bytes > max_bytes {
+                break;
+            }
+            section_bytes = candidate_bytes;
+            next += 1;
+        }
+        if next == offset && next < sections.len() {
+            return Err(problem(
+                "max_bytes is too small for the next complete evidence section",
+            ));
+        }
+        let response = code_context_response(
+            &workspace,
+            &sections[offset..next],
+            &coverage,
+            next,
+            sections.len(),
+            &fingerprint,
+        );
+        let serialized = serde_json::to_string(&response)?;
+        let (text, output_hits) = self.redactor.redact_counted(TextKind::Output, &serialized);
+        redacted += output_hits;
+        if text.len() > max_bytes {
+            return Err(problem(
+                "max_bytes is too small for response metadata; reduce requested paths or increase max_bytes",
+            ));
+        }
+        Ok(ToolText { text, redacted })
+    }
+
     pub fn batch_read(&self, args: BatchReadArgs) -> String {
         self.bounded_text(self.batch_read_inner(args, &CancellationToken::new()))
             .text
@@ -635,6 +1235,204 @@ impl AgentTools {
     }
 }
 
+type ParsedCodeContextAnchor = (String, Option<(usize, usize)>, Option<String>);
+
+struct ContextScope {
+    root: PathBuf,
+    lines: Option<(usize, usize)>,
+}
+
+impl ContextScope {
+    fn contains(&self, path: &Path, start: usize, end: usize) -> bool {
+        path.starts_with(&self.root)
+            && self
+                .lines
+                .is_none_or(|(lower, upper)| start >= lower && end <= upper)
+    }
+}
+
+fn snapshot_context_file(snapshot: &mut Sha256, kind: &str, path: &str, source: &str) {
+    for part in [kind, path, source] {
+        snapshot.update(part.len().to_le_bytes());
+        snapshot.update(part.as_bytes());
+    }
+}
+
+fn parse_code_context_anchor(raw: &str) -> ToolResult<ParsedCodeContextAnchor> {
+    let (path, range) = if let Some((candidate, range)) = raw.rsplit_once(':')
+        && range.contains('-')
+        && range
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    {
+        let Some((start, end)) = range.split_once('-') else {
+            return Err(problem("invalid code_context line range"));
+        };
+        let start = start
+            .parse::<usize>()
+            .map_err(|_| problem("invalid code_context line range start"))?;
+        let end = end
+            .parse::<usize>()
+            .map_err(|_| problem("invalid code_context line range end"))?;
+        if start == 0 || end < start {
+            return Err(problem(
+                "code_context line ranges must be 1-based with end >= start",
+            ));
+        }
+        (candidate, Some((start, end)))
+    } else {
+        (raw, None)
+    };
+    let (path, symbol) = if let Some((path, symbol)) = path.rsplit_once('#') {
+        if symbol.is_empty() || symbol.len() > 128 || symbol.chars().any(char::is_control) {
+            return Err(problem(
+                "code_context symbol anchors must be 1..=128 non-control characters",
+            ));
+        }
+        (path, Some(symbol.to_owned()))
+    } else {
+        (path, None)
+    };
+    if path.is_empty() {
+        return Err(problem(
+            "code_context path anchors require a non-empty path",
+        ));
+    }
+    Ok((path.to_owned(), range, symbol))
+}
+
+fn code_context_workspace_identity(path: &Path) -> serde_json::Value {
+    fn clean_command(cwd: &Path) -> std::process::Command {
+        let mut command = crate::process::background_git();
+        command
+            .current_dir(cwd)
+            .args(["--no-pager", "-c", "core.quotePath=false"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    let cwd = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    // Porcelain v2 supplies both HEAD and the changed records regardless
+    // of the starting subdirectory; obtain them together in one Git process.
+    let status = clean_command(cwd)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+            "-z",
+        ])
+        .output();
+    let Ok(status) = status else {
+        return serde_json::json!({
+            "base_head": null,
+            "dirty": null,
+            "git_available": false,
+            "reason": "git executable unavailable",
+        });
+    };
+    if !status.status.success() {
+        let inside = clean_command(cwd)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"));
+        return serde_json::json!({
+            "base_head": null,
+            "dirty": null,
+            "git_available": inside,
+            "reason": if inside { "clean_or_status_unavailable" } else { "path is not inside a Git worktree" },
+        });
+    }
+    let mut base_head = None;
+    let mut dirty = false;
+    for record in status
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        if let Some(oid) = record.strip_prefix(b"# branch.oid ")
+            && matches!(oid.len(), 40 | 64)
+            && oid.iter().all(u8::is_ascii_hexdigit)
+        {
+            base_head = std::str::from_utf8(oid).ok();
+        }
+        if !record.starts_with(b"# ") {
+            dirty = true;
+            // Porcelain advertises all headers before the first file record;
+            // do not interpret a rename's subsequent old filename as a header.
+            break;
+        }
+    }
+    serde_json::json!({
+        "base_head": base_head,
+        "dirty": dirty,
+        "git_available": true,
+        "reason": if dirty { "working_tree_dirty" } else { "clean_or_status_unavailable" },
+    })
+}
+
+fn code_context_response(
+    workspace: &serde_json::Value,
+    page: &[serde_json::Value],
+    coverage: &BTreeSet<&str>,
+    next: usize,
+    total: usize,
+    fingerprint: &str,
+) -> serde_json::Value {
+    let has_more = next < total;
+    let mut omitted = coverage
+        .iter()
+        .map(|reason| serde_json::json!({"path": ".", "reason": reason}))
+        .collect::<Vec<_>>();
+    if has_more {
+        omitted.push(serde_json::json!({"path": ".", "reason": "budget"}));
+    }
+    serde_json::json!({
+        "schema_version": 1,
+        "workspace": workspace,
+        "sections": page,
+        "omitted": omitted,
+        "truncated": has_more || !coverage.is_empty(),
+        "next_cursor": has_more.then(|| format!("v2:{fingerprint}:{next}")),
+    })
+}
+
+fn search_line_preview(raw: &str, found: Option<regex::Match<'_>>) -> String {
+    if raw.len() > 200
+        && let Some(found) = found
+        && raw[..found.end()].chars().take(200).count() >= 200
+    {
+        let start = raw[..found.start()]
+            .char_indices()
+            .rev()
+            .nth(39)
+            .map_or(0, |(index, _)| index);
+        let column = raw[..found.start()].chars().count() + 1;
+        format!("... [col {column}] {}", clip_chars(&raw[start..], 200))
+    } else {
+        clip_chars(raw, 200)
+    }
+}
+
 fn outline_fallback(source: &str, output: &mut Vec<String>) {
     static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -696,21 +1494,12 @@ impl<'a> SearchSink<'a> {
         }
         let raw = String::from_utf8_lossy(bytes);
         let raw = raw.trim_end_matches(['\n', '\r']);
-        let text = if matched
-            && raw.len() > 200
-            && let Some(found) = self.preview.and_then(|regex| regex.find(raw))
-            && raw[..found.end()].chars().take(200).count() >= 200
-        {
-            let start = raw[..found.start()]
-                .char_indices()
-                .rev()
-                .nth(39)
-                .map_or(0, |(index, _)| index);
-            let column = raw[..found.start()].chars().count() + 1;
-            format!("... [col {column}] {}", clip_chars(&raw[start..], 200))
+        let found = if matched && raw.len() > 200 {
+            self.preview.and_then(|regex| regex.find(raw))
         } else {
-            clip_chars(raw, 200)
+            None
         };
+        let text = search_line_preview(raw, found);
         self.bytes += text.len() + self.path_len + 8;
         self.rows.push((line, text));
         true
@@ -990,4 +1779,224 @@ mod tests {
             "{output}"
         );
     }
+
+    #[test]
+    fn code_context_returns_structured_evidence_and_request_bound_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for index in 0..4 {
+            fs::write(
+                root.join(format!("file{index}.txt")),
+                format!("evidence {index}\n"),
+            )
+            .unwrap();
+        }
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let args = CodeContextArgs {
+            patterns: None,
+            symbols: None,
+            subpath: None,
+            include: Some(vec!["fragments".into()]),
+            paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
+            max_bytes: Some(600),
+            cursor: None,
+        };
+        let first: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(args, &CancellationToken::new())
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_eq!(first["schema_version"], 1);
+        assert_eq!(first["sections"][0]["kind"], "fragment");
+        assert_eq!(first["truncated"], true);
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        let next_args = CodeContextArgs {
+            patterns: None,
+            symbols: None,
+            subpath: None,
+            include: Some(vec!["fragments".into()]),
+            paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
+            max_bytes: Some(600),
+            cursor: Some(cursor),
+        };
+        let next: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(next_args, &CancellationToken::new())
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_ne!(first["sections"][0]["path"], next["sections"][0]["path"]);
+        assert!(
+            tools
+                .code_context_inner(
+                    CodeContextArgs {
+                        patterns: Some(vec!["other".into()]),
+                        symbols: None,
+                        subpath: None,
+                        include: Some(vec!["fragments".into()]),
+                        paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
+                        max_bytes: Some(512),
+                        cursor: first["next_cursor"].as_str().map(str::to_owned),
+                    },
+                    &CancellationToken::new()
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn code_context_auto_inlines_only_converged_symbol_or_pattern_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/auth.rs"),
+            "pub fn authenticate() {\n    verify_token();\n}\n\npub fn verify_token() -> bool {\n    true\n}\n",
+        )
+        .unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+
+        let converged: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(
+                    CodeContextArgs {
+                        patterns: None,
+                        symbols: Some(vec!["authenticate".into()]),
+                        paths: Some(vec!["src/auth.rs".into()]),
+                        subpath: None,
+                        include: None,
+                        max_bytes: Some(8_000),
+                        cursor: None,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        let sections = converged["sections"].as_array().unwrap();
+        assert!(sections.iter().any(|section| section["kind"] == "symbol"));
+        assert!(
+            sections.iter().any(|section| section["kind"] == "fragment"
+                && section["reason"] == "converged_symbol_hit"),
+            "{converged}"
+        );
+
+        fs::write(
+            root.join("src/many.rs"),
+            (0..6)
+                .map(|index| format!("needle {index}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let broad: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(
+                    CodeContextArgs {
+                        patterns: Some(vec!["needle".into()]),
+                        symbols: None,
+                        paths: Some(vec!["src/many.rs".into()]),
+                        subpath: None,
+                        include: None,
+                        max_bytes: Some(8_000),
+                        cursor: None,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert!(
+            broad["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|section| section["kind"] != "fragment"),
+            "{broad}"
+        );
+    }
+
+    #[test]
+    fn code_context_respects_explicit_fragments_sensitive_paths_and_strict_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/large.rs"),
+            (1..=80)
+                .map(|line| format!("line {line:02} {}", "x".repeat(30)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        fs::write(root.join(".env"), "NEEDLE=fixture-only-value\n").unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+
+        let ranged: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(
+                    CodeContextArgs {
+                        patterns: None,
+                        symbols: None,
+                        paths: Some(vec!["src/large.rs:3-5".into()]),
+                        subpath: None,
+                        include: Some(vec!["fragments".into()]),
+                        max_bytes: Some(2_000),
+                        cursor: None,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_eq!(ranged["sections"][0]["start_line"], 3);
+        assert_eq!(ranged["sections"][0]["end_line"], 5);
+        assert!(
+            ranged["sections"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("line 03")
+        );
+
+        let sensitive: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(
+                    CodeContextArgs {
+                        patterns: Some(vec!["NEEDLE".into()]),
+                        symbols: None,
+                        paths: None,
+                        subpath: None,
+                        include: Some(vec!["matches".into()]),
+                        max_bytes: Some(4_000),
+                        cursor: None,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert!(
+            sensitive["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|section| section["path"] != ".env"),
+            "{sensitive}"
+        );
+        assert!(!sensitive.to_string().contains("fixture-only-value"));
+    }
 }
+

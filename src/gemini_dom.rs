@@ -502,6 +502,7 @@ pub(crate) fn is_readonly_auto_allow_tool(tool: &str) -> bool {
             | "workspace_snapshot"
             | "code_outline"
             | "code_search"
+            | "code_context"
             | "batch_read"
             | "git_diff"
     )
@@ -2106,6 +2107,7 @@ attachment_preview = [".my-preview"]
         assert!(is_readonly_auto_allow_tool("get_pending_task"));
         assert!(is_readonly_auto_allow_tool("workspace_snapshot"));
         assert!(is_readonly_auto_allow_tool("code_outline"));
+        assert!(is_readonly_auto_allow_tool("code_context"));
         assert!(is_readonly_auto_allow_tool("git_diff"));
 
         for blocked in [

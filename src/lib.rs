@@ -2,6 +2,7 @@ pub mod budgets;
 pub mod cdp;
 pub mod clock;
 pub mod compact;
+mod context_files;
 pub mod delegate;
 pub mod exec;
 pub mod gemini_dom;

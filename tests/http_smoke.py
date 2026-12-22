@@ -100,18 +100,18 @@ def _verify_modes(exe, log, allowlist, base):
     process, health = _spawn_server(exe, safe_root, allowlist, safe_port, safe_key, False)
     try:
         key = safe_key.read_text(encoding="ascii").strip()
-        assert health["tools"] == 8, health
+        assert health["tools"] == 9, health
         assert health.get("shell_exec") is False, health
         reply = _rpc_port(safe_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
-        assert len(names) == 8 and "shell_exec" not in names, names
+        assert len(names) == 9 and "shell_exec" not in names, names
         reply = _rpc_port(
             safe_port, key, "tools/call",
             {"name": "shell_exec", "arguments": {"command": "echo should-not-run"}},
         )
         assert "error" in reply, reply
         log(
-            "safe-mode spawn (no flag): tools=8 shell_exec=false; "
+            "safe-mode spawn (no flag): tools=9 shell_exec=false; "
             f"direct shell_exec rejected code={reply['error'].get('code')}"
         )
     finally:
@@ -127,11 +127,11 @@ def _verify_modes(exe, log, allowlist, base):
     )
     try:
         key = enabled_key.read_text(encoding="ascii").strip()
-        assert health["tools"] == 9, health
+        assert health["tools"] == 10, health
         assert health.get("shell_exec") is True, health
         reply = _rpc_port(enabled_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
-        assert len(names) == 9 and "shell_exec" in names, names
+        assert len(names) == 10 and "shell_exec" in names, names
         command = "[Console]::WriteLine('ok')" if sys.platform == "win32" else "printf 'ok\\n'"
         reply = _rpc_port(
             enabled_port, key, "tools/call",
@@ -141,7 +141,7 @@ def _verify_modes(exe, log, allowlist, base):
         assert not reply["result"].get("isError", False), reply
         text = "".join(item.get("text", "") for item in reply["result"]["content"])
         assert "ok" in text, text
-        log("full-mode spawn (--enable-shell-exec): tools=9 shell_exec=true; shell_exec executes")
+        log("full-mode spawn (--enable-shell-exec): tools=10 shell_exec=true; shell_exec executes")
     finally:
         process.kill()
         process.wait()
@@ -232,7 +232,7 @@ def _run(args):
         log("Private URL and key: REDACTED; all requests go directly to 127.0.0.1")
         body, _ = request("GET", "/health")
         health = json.loads(body)
-        assert health["tools"] == 9
+        assert health["tools"] == 10
         assert health.get("shell_exec") is True, health
         log("GET /health -> 200 " + body.decode())
         for header in ["X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"]:
@@ -267,19 +267,19 @@ def _run(args):
                 {"MCP-Protocol-Version": "2025-11-25"}, expected=202)
         log("notifications/initialized -> 202")
         tools = rpc("tools/list")["tools"]
-        names = ["workspace_snapshot", "code_outline", "code_search", "batch_read", "git_diff", "safe_patch", "scoped_exec", "shell_exec", "rollback_last"]
+        names = ["workspace_snapshot", "code_outline", "code_search", "code_context", "batch_read", "git_diff", "safe_patch", "scoped_exec", "shell_exec", "rollback_last"]
         assert [tool["name"] for tool in tools] == names, tools
-        assert len(tools) == 9
-        log("tools/list -> 200; exactly 9 tools; no session required")
+        assert len(tools) == 10
+        log("tools/list -> 200; exactly 10 tools; no session required")
         for index, tool in enumerate(tools):
             annotations = tool["annotations"]
-            assert annotations["readOnlyHint"] is (index < 5), tool
-            assert annotations["destructiveHint"] is (index >= 5), tool
+            assert annotations["readOnlyHint"] is (index < 6), tool
+            assert annotations["destructiveHint"] is (index >= 6), tool
             assert tool["inputSchema"]["type"] == "object", tool
             log(f"  {tool['name']}: readOnlyHint={annotations['readOnlyHint']}, destructiveHint={annotations['destructiveHint']}")
         old_tools = rpc("tools/list", version="2025-03-26")["tools"]
         assert [t["name"] for t in old_tools] == names
-        log("tools/list MCP-Protocol-Version=2025-03-26 -> 200; 9 tools")
+        log("tools/list MCP-Protocol-Version=2025-03-26 -> 200; 10 tools")
         for name, arguments in [
             ("workspace_snapshot", {"depth": 2, "max_entries": 80}),
             ("code_outline", {"subpath": "src", "max_files": 3}),

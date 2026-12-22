@@ -211,7 +211,7 @@ pub(super) async fn run_cross_review(
          Reported changed_files: {files_text}\n\
          Acceptance result: {acceptance_text}\n\n\
          Instructions:\n\
-         - Use ONLY read-only tools (`git_diff`, `batch_read`, `code_search`, `code_outline`) to inspect the real diff.\n\
+         - Use ONLY read-only tools (`git_diff`, `batch_read`, `code_context`, `code_search`, `code_outline`) to inspect the real diff.\n\
          - Categorize every finding with `[BLOCKER]`, `[WARNING]`, or `[NIT]`.\n\
          - Include an explicit `VERDICT: APPROVE`, `VERDICT: CHANGES_REQUESTED`, or `VERDICT: COMMENT` in the final result."
     );

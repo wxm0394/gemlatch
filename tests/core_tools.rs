@@ -55,9 +55,9 @@ fn tool_manifest_is_safe_by_default_eight_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = tool_definitions(false);
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 9);
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 9);
+    assert_eq!(tool_definitions(true).len(), 10);
     assert!(
         tool_definitions(true)
             .iter()
@@ -92,7 +92,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new(temp.path(), allowlist).unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 10);
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
