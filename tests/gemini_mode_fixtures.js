@@ -167,3 +167,17 @@ assert.equal(
     'visible header Chat/Task pair outside main should be accepted as fallbackPair when main has no mode controls',
 );
 console.log('Gemini mode discovery fixtures passed');
+const { currentWebModel } = vm.runInNewContext(source + '\n({ currentWebModel })');
+const modelPicker = new Element('button', { 'aria-label': 'Open mode picker, currently Neon High' }, 'NeonHigh', [
+    new Element('span', {}, 'Neon'), new Element('span', {}, 'High'),
+]);
+const selectedModel = new Element('div', { 'aria-checked': 'true' }, 'Deeper analysis 4 Neon');
+const modelDocument = { querySelectorAll: selector => selector === 'picker' ? [modelPicker] : [selectedModel] };
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Neon High');
+delete modelPicker.attrs['aria-label'];
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Deeper analysis 4 Neon');
+selectedModel.attrs['aria-checked'] = 'false';
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Neon High');
+assert.equal(currentWebModel({ querySelectorAll: () => [] }, ['picker'], ['option'], () => true), null);
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => false), null);
+console.log('Gemini model label and missing-picker fixtures passed');
