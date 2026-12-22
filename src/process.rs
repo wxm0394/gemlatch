@@ -27,6 +27,19 @@ use tokio_util::sync::CancellationToken;
 const HEAD_BYTES: usize = 8 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
+pub fn background_git() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = std::process::Command::new("git");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("git")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureMode {
     #[default]

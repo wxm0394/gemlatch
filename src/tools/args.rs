@@ -30,6 +30,26 @@ pub struct CodeSearchArgs {
     pub max_hits: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeContextArgs {
+    /// Explicit regular-expression anchors. Natural-language questions are
+    /// intentionally not accepted because they cannot be searched
+    /// deterministically.
+    pub patterns: Option<Vec<String>>,
+    /// Explicit symbol names to locate in supported language outlines
+    /// (Rust, TypeScript/TSX, Python, Go, C/C++).
+    pub symbols: Option<Vec<String>>,
+    /// Optional workspace-relative files or directories. A path may carry a
+    /// fragment anchor such as `src/auth.rs:18-72` or
+    /// `src/auth.rs#authenticate`.
+    pub paths: Option<Vec<String>>,
+    pub subpath: Option<String>,
+    pub include: Option<Vec<String>>,
+    pub max_bytes: Option<usize>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadItem {
