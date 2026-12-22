@@ -291,6 +291,10 @@ mod mcp_tests {
                     risk_points: vec![],
                     abort_inflight: false,
                     approval_card: false,
+                    actual_model: None,
+                    error_code: None,
+                    duration_ms: None,
+                    approval_tool: None,
                 },
             )
             .unwrap();

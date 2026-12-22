@@ -45,6 +45,13 @@ pub enum DomError {
         available: Vec<String>,
         observed: Option<String>,
     },
+    #[error(
+        "cannot verify requested Gemini Web model {requested:?}: this layout exposes no current-model label or selectable model options (UI mode: {ui_mode:?}). Task mode alone does not prove the model. Open a layout with a model picker or provide --selectors for visible model controls; no prompt was sent."
+    )]
+    ModelUnverifiable {
+        requested: Vec<String>,
+        ui_mode: Option<String>,
+    },
     #[error("failed to attach files in Gemini Web: {0}")]
     AttachmentFailed(String),
 }
@@ -320,20 +327,6 @@ async fn probe_page_inner(
                 }}
                 return null;
             }};
-            const allVis = (list) => {{
-                for (const q of list || []) {{
-                    const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
-                    if (nodes.length > 0) return nodes;
-                }}
-                return [];
-            }};
-            const all = (list) => {{
-                for (const q of list || []) {{
-                    const nodes = Array.from(document.querySelectorAll(q));
-                    if (nodes.length > 0) return nodes;
-                }}
-                return [];
-            }};
             const url = location.href || '';
             const lowerUrl = url.toLowerCase();
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
@@ -367,35 +360,15 @@ async fn probe_page_inner(
             // can keep `height: 0` while its `textContent` already holds the finished reply
             // (`innerText` is empty for zero-height nodes). Fall back to zero-size nodes and
             // `textContent` so read-only nonce tasks still settle in background windows.
-            let replies = allVis(sel.assistant_message);
-            let hiddenReplies = replies.length > 0 ? [] : all(sel.assistant_message);
-            const isElement = (node) => !!node && typeof node === 'object' && node.nodeType === 1;
-            const pickLast = (list) => (list.length > 0 ? list[list.length - 1] : null);
-            const visibleLast = pickLast(replies);
-            const hiddenLast = isElement(visibleLast) ? null : pickLast(hiddenReplies);
-            const lastNode = isElement(visibleLast) ? visibleLast : hiddenLast;
-            const lastText = isElement(lastNode) ? (lastNode.innerText || lastNode.textContent || '') : '';
+            const replies = collectReplyNodes(document, sel.assistant_message);
+            const lastText = readReplyText(replies.at(-1));
             const trimmedText = lastText.trim();
-            const replyCount = Math.max(
-                replies.filter(isElement).length,
-                hiddenReplies.filter(isElement).length,
-            );
+            const replyCount = replies.length;
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
             const uiMode = activeMode ? activeMode.mode : null;
-            let webModel = null;
-            const picker = firstVis(sel.model_picker);
-            if (picker) {{
-                const txt = (picker.innerText || '').trim().replace(/\s+/g, ' ');
-                if (txt) {{
-                    webModel = txt;
-                }} else {{
-                    const aria = picker.getAttribute('aria-label') || '';
-                    const m = aria.match(/currently\s+(.+)$/i);
-                    if (m && m[1]) webModel = m[1].trim();
-                }}
-            }}
+            const webModel = currentWebModel(document, sel.model_picker, sel.model_option, isVis);
             return {{
                 url,
                 page_lang: (() => {{ const l = document.documentElement && document.documentElement.lang ? String(document.documentElement.lang).trim() : ''; return l.length > 0 ? l : null; }})(),
@@ -579,14 +552,12 @@ pub async fn read_last_reply(
 ) -> Result<String, DomError> {
     let sel_json =
         serde_json::to_string(&selectors.assistant_message).unwrap_or_else(|_| "[]".into());
+    let reply_helpers = &PROBE_HELPERS[PROBE_HELPERS.find("function readReplyText(").unwrap()
+        ..PROBE_HELPERS.find("function modelControlText(").unwrap()];
     let script = format!(
         r#"(() => {{
-            {VISIBILITY_HELPER}
-            for (const q of {sel_json}) {{
-                const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
-                if (nodes.length > 0) return nodes[nodes.length - 1].innerText || '';
-            }}
-            return '';
+            {reply_helpers}
+            return readReplyText(collectReplyNodes(document, {sel_json}).at(-1));
         }})()"#
     );
     let val = cdp.eval_json(&script).await?;
@@ -1540,6 +1511,12 @@ pub async fn ensure_web_model_candidates(
             .find(|cand| web_model_matches(final_probe.web_model.as_deref(), cand))
     {
         return Ok(final_probe.web_model.unwrap_or_else(|| already.clone()));
+    }
+    if final_probe.web_model.is_none() && last_available.is_empty() {
+        return Err(DomError::ModelUnverifiable {
+            requested: candidates.to_vec(),
+            ui_mode: final_probe.ui_mode,
+        });
     }
     Err(DomError::ModelCandidatesMismatch {
         requested: candidates.to_vec(),

@@ -130,4 +130,19 @@ assert.equal(before.length, after.length);
 assert.equal(before.slice(-240), after.slice(-240));
 assert.notEqual(replyFingerprint(before), replyFingerprint(after));
 assert.equal(replyFingerprint(before), replyFingerprint(before));
+const replyHelpers = vm.runInNewContext(source + '\n({ readReplyText, collectReplyNodes })');
+const nonce = 'aabbcc1234';
+const complete = '[[[GL_RESULT_' + nonce + ']]]\nFull result\n[[[END_GL_RESULT_' + nonce + ']]]';
+for (const rendered of ['', '   ', '[[[GL_RESULT_' + nonce + ']]]\nFu', '[[[GL_RE']) {
+    assert.equal(replyHelpers.readReplyText({ innerText: rendered, textContent: complete }), complete);
+}
+assert.equal(replyHelpers.readReplyText({ innerText: 'Formatted\nreply', textContent: 'Formattedreply' }), 'Formatted\nreply');
+assert.equal(replyHelpers.readReplyText(undefined), '');
+const oldReply = { nodeType: 1, innerText: 'Old reply', textContent: 'Old reply' };
+const hiddenReply = { nodeType: 1, innerText: '', textContent: complete };
+const replyDocument = { querySelectorAll: selector => selector === 'message-content' ? [oldReply, hiddenReply] : [] };
+const replyNodes = replyHelpers.collectReplyNodes(replyDocument, ['message-content', 'model-response']);
+assert.equal(replyNodes.length, 2);
+assert.equal(replyHelpers.readReplyText(replyNodes.at(-1)), complete);
+assert.equal(replyHelpers.collectReplyNodes({ querySelectorAll: () => [true, null, 'not a node'] }, ['message-content']).length, 0);
 console.log(`${fixtures.length} approval-card fixtures and full-reply fingerprint passed`);

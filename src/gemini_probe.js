@@ -137,6 +137,55 @@ function replyFingerprint(text) {
     return hash >>> 0;
 }
 
+function readReplyText(node) {
+    const rendered = String(node?.innerText || '');
+    const content = String(node?.textContent || '');
+    if (!rendered.trim()) return content;
+    for (const match of content.matchAll(/\[\[\[GL_RESULT_([a-zA-Z0-9_-]+)\]\]\]/g)) {
+        const close = '[[[END_GL_RESULT_' + match[1] + ']]]';
+        if (content.indexOf(close, match.index + match[0].length) >= 0 && !rendered.includes(close)) return content;
+    }
+    return rendered;
+}
+
+function collectReplyNodes(document, selectors) {
+    for (const selector of selectors || []) {
+        const nodes = Array.from(document.querySelectorAll(selector))
+            .filter(node => !!node && typeof node === 'object' && node.nodeType === 1);
+        if (nodes.length) return nodes;
+    }
+    return [];
+}
+
+function modelControlText(element) {
+    const children = element.childNodes || element.children;
+    const text = children?.length
+        ? Array.from(children).map(child => child.nodeType === 3 ? child.textContent : modelControlText(child)).join(' ')
+        : element.innerText || element.textContent || '';
+    return String(text).normalize('NFKC').replace(/\s+/g, ' ').trim();
+}
+
+function currentWebModel(document, pickerSelectors, optionSelectors, isVisible) {
+    for (const selector of pickerSelectors || []) {
+        for (const picker of document.querySelectorAll(selector)) {
+            if (!isVisible(picker)) continue;
+            const aria = picker.getAttribute('aria-label') || '';
+            const current = aria.match(/\bcurrently\s+(.+)$/i);
+            if (current?.[1]?.trim()) return current[1].normalize('NFKC').replace(/\s+/g, ' ').trim();
+            for (const optionSelector of optionSelectors || []) {
+                for (const option of document.querySelectorAll(optionSelector)) {
+                    if (!isVisible(option) || !['aria-selected', 'aria-checked'].some(attr => option.getAttribute(attr) === 'true')) continue;
+                    const label = modelControlText(option);
+                    if (label) return label;
+                }
+            }
+            const label = modelControlText(picker);
+            if (label) return label;
+        }
+    }
+    return null;
+}
+
 function modeControlLabel(el) {
     const values = [el.innerText, el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.getAttribute?.('data-mode')];
     const normalizedValues = values

@@ -632,6 +632,10 @@ impl WorkspaceManager {
                                             risk_points: vec![],
                                             abort_inflight: true,
                                             approval_card: false,
+                                            actual_model: None,
+                                            error_code: Some("timed_out".into()),
+                                            duration_ms: None,
+                                            approval_tool: None,
                                         },
                                     )
                                 {
@@ -864,8 +868,20 @@ impl WorkspaceManager {
             ));
         }
         let snapshot = bus.get_task(&lease.task_id).map_err(internal)?;
+        let telemetry_error_code = (report.status != TaskStatus::Completed)
+            .then(|| report.exit_reason.clone())
+            .filter(|code| !code.is_empty());
+        let telemetry_duration_ms = (report.duration_ms > 0).then_some(report.duration_ms);
         let task = if snapshot.task.status.is_terminal() {
-            bus.public_snapshot(snapshot).task
+            let _ = bus.record_telemetry(
+                &lease.task_id,
+                report.web_model.clone(),
+                telemetry_error_code,
+                telemetry_duration_ms,
+                None,
+            );
+            let latest = bus.get_task(&lease.task_id).unwrap_or(snapshot);
+            bus.public_snapshot(latest).task
         } else {
             bus.finalize_task(
                 &lease.task_id,
@@ -879,6 +895,10 @@ impl WorkspaceManager {
                     risk_points: report.risk_points.clone(),
                     abort_inflight: false,
                     approval_card: false,
+                    actual_model: report.web_model.clone(),
+                    error_code: telemetry_error_code,
+                    duration_ms: telemetry_duration_ms,
+                    approval_tool: None,
                 },
             )
             .map_err(internal)?;

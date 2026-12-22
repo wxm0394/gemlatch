@@ -275,6 +275,14 @@ pub struct TaskRecord {
     pub updated_at: String,
     pub completed_at: Option<String>,
     pub report: Option<TaskReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_tool: Option<String>,
     #[serde(default)]
     pub seq: u64,
 }
@@ -354,6 +362,14 @@ pub struct FinalizeTaskRequest {
     pub abort_inflight: bool,
     #[serde(default)]
     pub approval_card: bool,
+    #[serde(default)]
+    pub actual_model: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub approval_tool: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -903,6 +919,10 @@ impl TaskBus {
             updated_at: timestamp,
             completed_at: None,
             report: None,
+            actual_model: None,
+            error_code: None,
+            duration_ms: None,
+            approval_tool: None,
             seq: next_seq,
         };
         // Reserve room for up to ten rounds of escaped command tails and the final report.
@@ -1325,6 +1345,18 @@ impl TaskBus {
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
         task.seq = next_seq;
+        if req.actual_model.is_some() {
+            task.actual_model = req.actual_model;
+        }
+        if req.error_code.is_some() {
+            task.error_code = req.error_code;
+        }
+        if req.duration_ms.is_some() {
+            task.duration_ms = req.duration_ms;
+        }
+        if req.approval_tool.is_some() {
+            task.approval_tool = req.approval_tool;
+        }
         if req.summary.is_some()
             || !req.changed_files.is_empty()
             || req.verification.is_some()
@@ -1359,6 +1391,55 @@ impl TaskBus {
         drop(guard);
         self.publish(next_data, next_seq, |_| {})?;
         Ok((record, true))
+    }
+
+    /// Backfill execution telemetry onto an active or already-terminal task record
+    /// without altering its terminal status or existing non-empty fields.
+    pub fn record_telemetry(
+        &self,
+        task_id: &str,
+        actual_model: Option<String>,
+        error_code: Option<String>,
+        duration_ms: Option<u64>,
+        approval_tool: Option<String>,
+    ) -> Result<Option<TaskRecord>, TaskBusError> {
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let Some(index) = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+        else {
+            return Ok(None);
+        };
+        let task = &mut next_data.tasks[index];
+        let mut changed = false;
+        if task.actual_model.is_none() && actual_model.is_some() {
+            task.actual_model = actual_model;
+            changed = true;
+        }
+        if task.error_code.is_none() && error_code.is_some() {
+            task.error_code = error_code;
+            changed = true;
+        }
+        if task.duration_ms.is_none() && duration_ms.is_some() {
+            task.duration_ms = duration_ms;
+            changed = true;
+        }
+        if task.approval_tool.is_none() && approval_tool.is_some() {
+            task.approval_tool = approval_tool;
+            changed = true;
+        }
+        if !changed {
+            return Ok(Some(task.clone()));
+        }
+        let next_seq = guard.seq.saturating_add(1);
+        task.seq = next_seq;
+        let record = task.clone();
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
+        Ok(Some(record))
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<TaskSnapshot, TaskBusError> {
@@ -1894,6 +1975,10 @@ mod tests {
                     risk_points: vec![],
                     abort_inflight: false,
                     approval_card: false,
+                    actual_model: None,
+                    error_code: None,
+                    duration_ms: None,
+                    approval_tool: None,
                 },
             )
             .unwrap();
@@ -2399,5 +2484,67 @@ mod tests {
         );
         bus.finish_tool(Some(&task.task_id), "code_search", true, 5);
         assert_eq!(bus.in_flight_calls(), 0);
+    }
+
+    #[test]
+    fn task_record_persists_telemetry_and_keeps_legacy_defaults() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus
+            .submit_task(sample_req("Telemetry task", false))
+            .unwrap();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+        let finalized = bus
+            .finalize_task(
+                &task.task_id,
+                FinalizeTaskRequest {
+                    status: TaskStatus::NeedsHuman,
+                    summary: Some("Gemini Web approval card (tool: report task done).".into()),
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    abort_inflight: false,
+                    approval_card: true,
+                    actual_model: Some("Neon".into()),
+                    error_code: Some("approval_card".into()),
+                    duration_ms: Some(12345),
+                    approval_tool: Some("report task done".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(finalized.actual_model.as_deref(), Some("Neon"));
+        assert_eq!(finalized.error_code.as_deref(), Some("approval_card"));
+        assert_eq!(finalized.duration_ms, Some(12345));
+        assert_eq!(finalized.approval_tool.as_deref(), Some("report task done"));
+
+        let backfilled = bus
+            .record_telemetry(
+                &task.task_id,
+                Some("Hydrogen".into()),
+                Some("ignored".into()),
+                Some(999),
+                Some("other".into()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(backfilled.actual_model.as_deref(), Some("Neon"));
+        assert_eq!(backfilled.error_code.as_deref(), Some("approval_card"));
+        assert_eq!(backfilled.duration_ms, Some(12345));
+        assert_eq!(
+            backfilled.approval_tool.as_deref(),
+            Some("report task done")
+        );
+
+        let mut legacy = serde_json::to_value(&backfilled).unwrap();
+        for key in ["actual_model", "error_code", "duration_ms", "approval_tool"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let parsed: TaskRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.actual_model, None);
+        assert_eq!(parsed.error_code, None);
+        assert_eq!(parsed.duration_ms, None);
+        assert_eq!(parsed.approval_tool, None);
     }
 }

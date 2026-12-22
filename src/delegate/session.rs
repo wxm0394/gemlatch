@@ -104,6 +104,10 @@ pub(super) struct FinalizeRemoteInput<'a> {
     pub(super) risk_points: &'a [String],
     pub(super) abort_inflight: bool,
     pub(super) approval_card: bool,
+    pub(super) actual_model: Option<&'a str>,
+    pub(super) error_code: Option<&'a str>,
+    pub(super) duration_ms: Option<u64>,
+    pub(super) approval_tool: Option<&'a str>,
 }
 
 impl<'a> FinalizeRemoteInput<'a> {
@@ -118,6 +122,10 @@ impl<'a> FinalizeRemoteInput<'a> {
             risk_points: &[],
             abort_inflight: false,
             approval_card: false,
+            actual_model: None,
+            error_code: None,
+            duration_ms: None,
+            approval_tool: None,
         }
     }
 }
@@ -150,7 +158,8 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
     let kind = match &err {
         DomError::UiModeMismatch { .. }
         | DomError::ModelMismatch { .. }
-        | DomError::ModelCandidatesMismatch { .. } => DelegateErrorKind::GateMismatch,
+        | DomError::ModelCandidatesMismatch { .. }
+        | DomError::ModelUnverifiable { .. } => DelegateErrorKind::GateMismatch,
         DomError::Selectors(_) => DelegateErrorKind::LocalError,
         DomError::Cdp(_)
         | DomError::InputNotFound
@@ -572,6 +581,18 @@ async fn confirm_remote(
     });
     if input.approval_card {
         payload["approval_card"] = Value::Bool(true);
+    }
+    if let Some(model) = input.actual_model {
+        payload["actual_model"] = Value::String(model.to_owned());
+    }
+    if let Some(code) = input.error_code {
+        payload["error_code"] = Value::String(code.to_owned());
+    }
+    if let Some(ms) = input.duration_ms {
+        payload["duration_ms"] = json!(ms);
+    }
+    if let Some(tool) = input.approval_tool {
+        payload["approval_tool"] = Value::String(tool.to_owned());
     }
     #[derive(Deserialize)]
     struct Confirmation {
