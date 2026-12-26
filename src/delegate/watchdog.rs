@@ -1723,6 +1723,105 @@ fn parse_max_timeout_sec(base_timeout_sec: u64) -> u64 {
         .unwrap_or(default_cap)
 }
 
+fn parse_stuck_reload_sec_from(raw: Option<&str>) -> Option<Duration> {
+    let secs = match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => return None,
+        Some(v) => v.clamp(30, 900),
+        None => 120,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+fn parse_stuck_reload_sec() -> Option<Duration> {
+    parse_stuck_reload_sec_from(std::env::var("GEMLATCH_STUCK_RELOAD_SEC").ok().as_deref())
+}
+
+/// Detects a desktop browser tab frozen in a "Connecting..." / generating state
+/// after the backend stream has silently stalled or already finished server-side.
+struct StuckStreamMonitor {
+    threshold: Option<Duration>,
+    max_reloads: u32,
+    reloads_done: u32,
+    stuck_since: Option<Instant>,
+    last_reply_len: usize,
+    last_reply_fingerprint: u32,
+    last_total_calls: u64,
+}
+
+impl StuckStreamMonitor {
+    fn new(threshold: Option<Duration>, max_reloads: u32) -> Self {
+        Self {
+            threshold,
+            max_reloads,
+            reloads_done: 0,
+            stuck_since: None,
+            last_reply_len: 0,
+            last_reply_fingerprint: 0,
+            last_total_calls: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stuck_since = None;
+    }
+
+    fn reloads_done(&self) -> u32 {
+        self.reloads_done
+    }
+
+    fn max_reloads(&self) -> u32 {
+        self.max_reloads
+    }
+
+    fn threshold_secs(&self) -> u64 {
+        self.threshold.map_or(0, |d| d.as_secs())
+    }
+
+    fn observe(
+        &mut self,
+        now: Instant,
+        probe: &PageProbe,
+        heartbeat: Option<&McpHeartbeat>,
+    ) -> bool {
+        let Some(threshold) = self.threshold else {
+            return false;
+        };
+        if self.reloads_done >= self.max_reloads {
+            self.stuck_since = None;
+            return false;
+        }
+        let total_calls = heartbeat.map_or(0, |hb| hb.total_calls_for_task);
+        let in_flight = heartbeat.is_some_and(|hb| hb.in_flight_calls > 0);
+        let dom_changed = probe.last_reply_len != self.last_reply_len
+            || probe.last_reply_fingerprint != self.last_reply_fingerprint;
+        let mcp_progressed = total_calls > self.last_total_calls;
+        if dom_changed {
+            self.last_reply_len = probe.last_reply_len;
+            self.last_reply_fingerprint = probe.last_reply_fingerprint;
+        }
+        if mcp_progressed {
+            self.last_total_calls = total_calls;
+        }
+        if !probe.generating
+            || probe.approval_card_visible
+            || !is_specific_gemini_chat_url(&probe.url)
+            || in_flight
+            || dom_changed
+            || mcp_progressed
+        {
+            self.stuck_since = None;
+            return false;
+        }
+        let since = *self.stuck_since.get_or_insert(now);
+        if now.duration_since(since) >= threshold {
+            self.reloads_done += 1;
+            self.stuck_since = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// Wall time identifies the phase start; monotonic time enforces the frozen deadline.
 struct AcceptanceDeadline {
     execution: Instant,
@@ -1831,6 +1930,7 @@ async fn watchdog_loop(
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut round_deadline = deadline.execution;
     let mut consecutive_auto_allows: u32 = 0;
+    let mut stuck_monitor = StuckStreamMonitor::new(parse_stuck_reload_sec(), 2);
 
     loop {
         let iter_started = Instant::now();
@@ -1953,6 +2053,7 @@ async fn watchdog_loop(
                         );
                         tokio::time::sleep(Duration::from_millis(800)).await;
                         stability.reset_idle();
+                        stuck_monitor.reset();
                         continue;
                     }
                 }
@@ -2004,6 +2105,7 @@ async fn watchdog_loop(
                             page.task_id
                         );
                         stability.reset_idle();
+                        stuck_monitor.reset();
                         continue;
                     }
                 }
@@ -2089,6 +2191,23 @@ async fn watchdog_loop(
         let marked =
             read_only && stability.marked_ready(&probe, nonce, has_new_reply && !heartbeat_active);
         if !stable && !marked {
+            if stuck_monitor.observe(now, &probe, envelope.map(|env| &env.mcp_heartbeat)) {
+                eprintln!(
+                    "[GemLatch] Gemini Web tab appears stuck generating/connecting with no DOM or MCP progress for {}s on {}; reloading tab ({}/{})...",
+                    stuck_monitor.threshold_secs(),
+                    probe.url,
+                    stuck_monitor.reloads_done(),
+                    stuck_monitor.max_reloads(),
+                );
+                let _ = page.cdp.reload().await;
+                let settle = Duration::from_secs(4)
+                    .min(round_deadline.saturating_duration_since(Instant::now()));
+                if !settle.is_zero() {
+                    tokio::time::sleep(settle).await;
+                }
+                stability.reset_idle();
+                continue;
+            }
             let interval = if stability.marked_since.is_some() {
                 MARKED_SAMPLE
             } else {
@@ -2813,6 +2932,7 @@ mod tests {
 
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
+        StuckStreamMonitor, parse_stuck_reload_sec_from,
         TaskStatus, auto_allow_readonly_enabled, classify_fallback_reply, desktop_notify_disabled,
         interactive_ready_required_streak, local_acceptance_enabled, looks_like_gemini_web_error,
         looks_like_mcp_disconnected, looks_like_tool_call_limit, nudge_prompt_for_reply,
@@ -3223,5 +3343,106 @@ mod tests {
             super::extract_approval_tool("Let Gemini use rm -rf /; bad?"),
             None
         );
+    }
+
+    #[test]
+    fn parse_stuck_reload_sec_handles_default_disable_and_clamp() {
+        assert_eq!(
+            parse_stuck_reload_sec_from(None),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(parse_stuck_reload_sec_from(Some("0")), None);
+        assert_eq!(
+            parse_stuck_reload_sec_from(Some("10")),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_stuck_reload_sec_from(Some("180")),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(
+            parse_stuck_reload_sec_from(Some("5000")),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(
+            parse_stuck_reload_sec_from(Some("bad")),
+            Some(Duration::from_secs(120))
+        );
+    }
+
+    #[test]
+    fn stuck_stream_monitor_triggers_reload_after_threshold_and_respects_cap() {
+        let mut monitor = StuckStreamMonitor::new(Some(Duration::from_secs(120)), 2);
+        let t0 = Instant::now();
+        let probe = PageProbe {
+            url: "https://gemini.google.com/app/ebb05e0fdafde6dd?hl=en".into(),
+            generating: true,
+            last_reply_len: 100,
+            last_reply_fingerprint: 7,
+            ..Default::default()
+        };
+        let hb = McpHeartbeat {
+            total_calls_for_task: 2,
+            in_flight_calls: 0,
+            ..Default::default()
+        };
+
+        // First observation seeds DOM/MCP baselines and does not trigger.
+        assert!(!monitor.observe(t0, &probe, Some(&hb)));
+        // Second observation starts the stuck timer.
+        assert!(!monitor.observe(t0 + Duration::from_secs(1), &probe, Some(&hb)));
+        assert!(!monitor.observe(t0 + Duration::from_secs(120), &probe, Some(&hb)));
+        // Once >= 120s have elapsed with no progress, trigger reload #1.
+        assert!(monitor.observe(t0 + Duration::from_secs(121), &probe, Some(&hb)));
+        assert_eq!(monitor.reloads_done(), 1);
+
+        // Reload #2 after another 120s of silence.
+        assert!(!monitor.observe(t0 + Duration::from_secs(125), &probe, Some(&hb)));
+        assert!(monitor.observe(t0 + Duration::from_secs(245), &probe, Some(&hb)));
+        assert_eq!(monitor.reloads_done(), 2);
+
+        // Cap reached: no third reload.
+        assert!(!monitor.observe(t0 + Duration::from_secs(500), &probe, Some(&hb)));
+        assert_eq!(monitor.reloads_done(), 2);
+    }
+
+    #[test]
+    fn stuck_stream_monitor_resets_on_dom_progress_mcp_activity_or_non_chat_url() {
+        let mut monitor = StuckStreamMonitor::new(Some(Duration::from_secs(60)), 2);
+        let t0 = Instant::now();
+        let mut probe = PageProbe {
+            url: "https://gemini.google.com/app/abc123456789?hl=en".into(),
+            generating: true,
+            last_reply_len: 50,
+            last_reply_fingerprint: 11,
+            ..Default::default()
+        };
+        let mut hb = McpHeartbeat {
+            total_calls_for_task: 1,
+            in_flight_calls: 0,
+            ..Default::default()
+        };
+
+        assert!(!monitor.observe(t0, &probe, Some(&hb)));
+        assert!(!monitor.observe(t0 + Duration::from_secs(1), &probe, Some(&hb)));
+
+        // In-flight MCP tool call resets timer.
+        hb.in_flight_calls = 1;
+        assert!(!monitor.observe(t0 + Duration::from_secs(50), &probe, Some(&hb)));
+        hb.in_flight_calls = 0;
+
+        // DOM reply growth resets timer.
+        assert!(!monitor.observe(t0 + Duration::from_secs(55), &probe, Some(&hb)));
+        probe.last_reply_len = 80;
+        probe.last_reply_fingerprint = 12;
+        assert!(!monitor.observe(t0 + Duration::from_secs(110), &probe, Some(&hb)));
+
+        // Non-chat bare /app URL never reloads.
+        let bare = PageProbe {
+            url: "https://gemini.google.com/app?hl=en".into(),
+            ..probe.clone()
+        };
+        assert!(!monitor.observe(t0 + Duration::from_secs(300), &bare, Some(&hb)));
+        assert_eq!(monitor.reloads_done(), 0);
     }
 }
