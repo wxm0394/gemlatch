@@ -137,6 +137,58 @@ function replyFingerprint(text) {
     return hash >>> 0;
 }
 
+function detectConnectingApp(document, isVisible) {
+    const turns = 'model-response,[data-test-id*="model-response"]';
+    const excluded = 'user-query,[data-test-id="user-query"],input-area-v2,.input-area-container,[contenteditable="true"],code,pre,textarea,[hidden],[aria-hidden="true"],[inert],bard-sidenav,side-navigation-content,nav,[role="navigation"]';
+    const prose = 'message-content,.model-response-text,[data-test-id="message-content"]';
+    const statusContainers = 'tool-use,extension-processing,model-thoughts,thinking-process,[role="status"],[data-test-id*="tool"],[data-test-id*="status"],[data-test-id*="connect"],.tool-call,.processing-state,.status-text';
+    const connectRe = /^(?:[a-z][a-z0-9_]*\s+)?(?:connecting to|(?:正在)?(?:连接|連線)(?:到|至)?)\s+@?([a-z0-9\p{Script=Han}][\w .+-]{0,62}?)(?:\s*(?:\.{1,3}|…))?$/iu;
+
+    let scope = document;
+    if (typeof document?.querySelectorAll === 'function') {
+        const allTurns = Array.from(document.querySelectorAll(turns))
+            .filter(el => el && !el.closest?.(excluded));
+        if (allTurns.length > 0) {
+            scope = allTurns.at(-1);
+        }
+    }
+
+    let matchedApp = null;
+    const visit = (el, isRoot) => {
+        if (!el || typeof el !== 'object') return;
+        if (!isRoot) {
+            if (typeof el.matches === 'function' && el.matches(excluded)) return;
+            if (typeof el.closest === 'function' && el.closest(excluded)) return;
+            const inProse = typeof el.closest === 'function' && el.closest(prose);
+            const inStatus = typeof el.closest === 'function' && el.closest(statusContainers);
+            if ((!inProse || inStatus) && isVisible(el)) {
+                const rawValues = [
+                    el.innerText,
+                    typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : null,
+                ];
+                for (const raw of rawValues) {
+                    if (!raw) continue;
+                    const cleaned = String(raw)
+                        .normalize('NFKC')
+                        .replace(/\p{Cf}/gu, '')
+                        .replace(/\s+/g, ' ')
+                        .trim();
+                    if (!cleaned || cleaned.length > 96) continue;
+                    const m = connectRe.exec(cleaned);
+                    if (m && m[1]) {
+                        matchedApp = m[1].trim();
+                    }
+                }
+            }
+        }
+        for (const child of Array.from(el.children || [])) {
+            visit(child, false);
+        }
+    };
+    visit(scope, scope === document);
+    return matchedApp;
+}
+
 function readReplyText(node) {
     const rendered = String(node?.innerText || '');
     const content = String(node?.textContent || '');

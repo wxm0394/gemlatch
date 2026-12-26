@@ -74,10 +74,184 @@ fn inject_task_id_property(schema: &mut serde_json::Value) {
         if let Some(props_obj) = props.as_object_mut() {
             props_obj.entry("task_id").or_insert_with(|| {
                 serde_json::json!({
-                    "type": ["string", "null"],
+                    "type": "string",
                     "description": "Delegated task ID for concurrent/swarm routing, for example task_id=\"task_20261215_000001_aabbcc\". Required on every worker tool call while swarm mode is active; omit only in a single non-swarm task when get_pending_task did not require it."
                 })
             });
+        }
+    }
+}
+
+/// Normalize `schemars` Draft 2020-12 output into a flat, single-type JSON Schema
+/// compatible with Gemini Web Connected Apps `FunctionDeclaration` compilation:
+/// - strips root `$schema` and schema-level `title` metadata,
+/// - inlines `$defs` / `$ref` (preserving field-level `description` / `default`),
+/// - collapses optional nullable unions (`type: ["T", "null"]` and `anyOf: [X, {type: "null"}]`),
+/// - removes Rust-specific integer `format` annotations (`uint*`, `int8`, `int16`, `int`).
+fn normalize_mcp_input_schema(schema: &mut serde_json::Value) {
+    let defs = schema
+        .as_object_mut()
+        .and_then(|root| {
+            root.remove("$schema");
+            root.remove("title");
+            root.remove("definitions");
+            root.remove("$defs")
+        })
+        .and_then(|val| match val {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    normalize_schema_node(schema, &defs, false, 0);
+}
+
+fn is_null_branch(node: &serde_json::Value) -> bool {
+    node.as_object().is_some_and(|obj| {
+        obj.get("type").and_then(serde_json::Value::as_str) == Some("null")
+            && obj.keys().all(|k| k == "type")
+    })
+}
+
+fn normalize_schema_node(
+    node: &mut serde_json::Value,
+    defs: &serde_json::Map<String, serde_json::Value>,
+    is_required: bool,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    if matches!(node, serde_json::Value::Bool(true)) {
+        *node = serde_json::json!({ "type": "object" });
+        return;
+    }
+    if let Some(ref_target) = node
+        .as_object()
+        .and_then(|obj| obj.get("$ref"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| {
+            s.strip_prefix("#/$defs/")
+                .or_else(|| s.strip_prefix("#/definitions/"))
+        })
+        .map(str::to_owned)
+        && let Some(resolved) = defs.get(&ref_target).cloned()
+    {
+        let prev_desc = node.as_object().and_then(|o| o.get("description").cloned());
+        let prev_default = node.as_object().and_then(|o| o.get("default").cloned());
+        *node = resolved;
+        if let Some(obj) = node.as_object_mut() {
+            if let Some(desc) = prev_desc {
+                obj.insert("description".into(), desc);
+            }
+            if let Some(def_val) = prev_default {
+                obj.insert("default".into(), def_val);
+            }
+        }
+    }
+
+    if !is_required {
+        for union_key in ["anyOf", "oneOf"] {
+            let collapsed = node
+                .as_object()
+                .and_then(|obj| obj.get(union_key))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|branches| {
+                    let non_null: Vec<&serde_json::Value> = branches
+                        .iter()
+                        .filter(|branch| !is_null_branch(branch))
+                        .collect();
+                    let had_null = non_null.len() < branches.len();
+                    (had_null && non_null.len() == 1).then(|| non_null[0].clone())
+                });
+            if let Some(single) = collapsed {
+                let prev_desc = node.as_object().and_then(|o| o.get("description").cloned());
+                let prev_default = node.as_object().and_then(|o| o.get("default").cloned());
+                *node = single;
+                if let Some(obj) = node.as_object_mut() {
+                    if let Some(desc) = prev_desc {
+                        obj.insert("description".into(), desc);
+                    }
+                    if let Some(def_val) = prev_default {
+                        obj.insert("default".into(), def_val);
+                    }
+                }
+                normalize_schema_node(node, defs, is_required, depth + 1);
+                return;
+            }
+        }
+    }
+
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    obj.remove("title");
+
+    if !is_required && let Some(types) = obj.get("type").and_then(serde_json::Value::as_array) {
+        let non_null: Vec<&str> = types
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|t| *t != "null")
+            .collect();
+        if non_null.len() == 1 && non_null.len() < types.len() {
+            obj.insert(
+                "type".into(),
+                serde_json::Value::String(non_null[0].to_owned()),
+            );
+        }
+    }
+
+    if let Some(fmt) = obj.get("format").and_then(serde_json::Value::as_str)
+        && (fmt.starts_with("uint") || matches!(fmt, "int" | "int8" | "int16"))
+    {
+        obj.remove("format");
+    }
+
+    let required_fields: Vec<String> = obj
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(props) = obj
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for (prop_name, prop_schema) in props.iter_mut() {
+            let prop_required = required_fields.iter().any(|r| r == prop_name);
+            normalize_schema_node(prop_schema, defs, prop_required, depth + 1);
+            if prop_name == "manifest"
+                && let Some(prop_obj) = prop_schema.as_object_mut()
+                && !prop_obj.contains_key("type")
+            {
+                prop_obj.insert("type".into(), serde_json::Value::String("object".into()));
+            }
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        match items {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    normalize_schema_node(item, defs, true, depth + 1);
+                }
+            }
+            other => normalize_schema_node(other, defs, true, depth + 1),
+        }
+    }
+    if let Some(add_props) = obj.get_mut("additionalProperties")
+        && add_props.is_object()
+    {
+        normalize_schema_node(add_props, defs, false, depth + 1);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get_mut(key).and_then(serde_json::Value::as_array_mut) {
+            for branch in arr {
+                normalize_schema_node(branch, defs, is_required, depth + 1);
+            }
         }
     }
 }
@@ -90,6 +264,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     ) -> Tool {
         let mut schema = schemars::schema_for!(A).to_value();
         inject_task_id_property(&mut schema);
+        normalize_mcp_input_schema(&mut schema);
         Tool::new(
             name,
             description,
@@ -175,7 +350,8 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 description: &'static str,
                 read_only: bool,
             ) -> Tool {
-                let schema = schemars::schema_for!(A).to_value();
+                let mut schema = schemars::schema_for!(A).to_value();
+                normalize_mcp_input_schema(&mut schema);
                 Tool::new(
                     name,
                     description,
@@ -190,7 +366,8 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                         .destructive(!read_only),
                 )
             }
-            let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
+            let mut get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
+            normalize_mcp_input_schema(&mut get_schema);
             let get_tool = Tool::new(
                 "get_pending_task",
                 "Read the currently pending delegated task specification, constraints, acceptance criteria and sanitized, bounded context previews. Pass task_id=\"task_20261215_000001_aabbcc\" in swarm mode. First delivery claims the task; later calls return the active task.",
@@ -207,7 +384,8 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                     .idempotent(true),
             );
 
-            let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
+            let mut report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
+            normalize_mcp_input_schema(&mut report_schema);
             let report_tool = Tool::new(
                 "report_task_done",
                 "Report completion, failure, or clarifying questions for delegated tasks. Pass the exact task_id (for example task_id=\"task_20261215_000001_aabbcc\") on every swarm call. Replays reuse acceptance_attempt (default 1); after fixing failure N, pass acceptance_attempt=N+1.",
@@ -245,6 +423,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
             let mut schema = schemars::schema_for!(ReadImageArgs).to_value();
             inject_task_id_property(&mut schema);
+            normalize_mcp_input_schema(&mut schema);
             Tool::new(
                 "read_image",
                 "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
@@ -468,6 +647,19 @@ impl McpServer {
         self
     }
 
+    pub fn tools_for_origin(&self, local_host: bool) -> Vec<Tool> {
+        self.definitions
+            .iter()
+            .filter(|tool| local_host || !is_batch_orchestration_tool(tool.name.as_ref()))
+            .cloned()
+            .map(|mut tool| {
+                if !local_host {
+                    tool.output_schema = None;
+                }
+                tool
+            })
+            .collect()
+    }
     pub fn task_tools_registry(&self) -> TaskToolsRegistry {
         self.task_tools.clone()
     }
@@ -776,9 +968,16 @@ impl McpServer {
                 uses_json,
             ),
         };
+        let is_error = tool_output.is_error;
         let finished_task_id = heartbeat.as_ref().and_then(|hb| hb.task_id.clone());
+        let response_task_id = tool_output
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("task_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         if let Some(hb) = heartbeat {
-            hb.finish(!tool_output.is_error);
+            hb.finish(!is_error);
         }
         if !is_delegate_tool
             && let Some(tid) = finished_task_id.as_deref()
@@ -788,19 +987,31 @@ impl McpServer {
         {
             tool_output.content.push(ContentBlock::text(hint));
         }
-        if is_report_done
-            && let Some(tid) = requested_task_id.as_deref()
-            && let Some(bus) = &tool_bus
-            && let Ok(snap) = bus.get_task(tid)
-            && snap.task.status.is_terminal()
-            && !snap.task.managed
-        {
-            self.task_tools
-                .write()
-                .expect("task_tools lock")
-                .remove(tid);
+        let mut call_result = tool_output.into_result();
+        if !allow_batch_orchestration {
+            // Gemini Web Worker tools omit outputSchema; stripping duplicate
+            // structuredContent halves wire payload size (especially get_pending_task
+            // and code_context) while keeping content[0].text canonical.
+            call_result.structured_content = None;
         }
-        Ok(tool_output.into_result().into())
+        if is_report_done && let Some(bus) = &tool_bus {
+            let finalized_tid = requested_task_id
+                .as_deref()
+                .or(response_task_id.as_deref())
+                .map(str::to_owned)
+                .or_else(|| bus.active_task_id());
+            if let Some(tid) = finalized_tid
+                && let Ok(snap) = bus.get_task(&tid)
+                && snap.task.status.is_terminal()
+                && !snap.task.managed
+            {
+                self.task_tools
+                    .write()
+                    .expect("task_tools lock")
+                    .remove(&tid);
+            }
+        }
+        Ok(call_result.into())
     }
 }
 
@@ -1017,11 +1228,7 @@ impl ServerHandler for McpServer {
     ) -> Result<ListToolsResult, McpError> {
         let local_host = request_is_verified_local(&context);
         Ok(ListToolsResult::with_all_items(
-            self.definitions
-                .iter()
-                .filter(|tool| local_host || !is_batch_orchestration_tool(tool.name.as_ref()))
-                .cloned()
-                .collect(),
+            self.tools_for_origin(local_host),
         ))
     }
 

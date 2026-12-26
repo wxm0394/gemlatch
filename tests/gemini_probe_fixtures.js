@@ -4,8 +4,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_probe.js'), 'utf8');
-const { hasVisibleApprovalCard, replyFingerprint } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, replyFingerprint })`,
+const { hasVisibleApprovalCard, replyFingerprint, detectConnectingApp } = vm.runInNewContext(
+    `${source}\n({ hasVisibleApprovalCard, replyFingerprint, detectConnectingApp })`,
 );
 
 class Element {
@@ -145,4 +145,49 @@ const replyNodes = replyHelpers.collectReplyNodes(replyDocument, ['message-conte
 assert.equal(replyNodes.length, 2);
 assert.equal(replyHelpers.readReplyText(replyNodes.at(-1)), complete);
 assert.equal(replyHelpers.collectReplyNodes({ querySelectorAll: () => [true, null, 'not a node'] }, ['message-content']).length, 0);
-console.log(`${fixtures.length} approval-card fixtures and full-reply fingerprint passed`);
+
+const connectingFixtures = [
+    ['English status inside model-response', 'Gemlatch', node('model-response', {}, '',
+        node('div', { class: 'processing-state' }, 'Connecting to Gemlatch'),
+    )],
+    ['Material icon ligature + ellipsis', 'Gemlatch', node('model-response', {}, '',
+        node('div', { role: 'status' }, 'sync\nConnecting to @Gemlatch…'),
+    )],
+    ['Simplified Chinese status', 'Gemlatch', node('model-response', {}, '',
+        node('div', { role: 'status' }, '正在连接到 Gemlatch...'),
+    )],
+    ['Traditional Chinese status', 'Gemlatch', node('model-response', {}, '',
+        node('extension-processing', {}, '正在連線至 Gemlatch'),
+    )],
+    ['Accessible aria-label spinner', 'Gemlatch', node('model-response', {}, '',
+        node('div', { role: 'status', 'aria-label': 'Connecting to Gemlatch' }, ''),
+    )],
+    ['Status container inside message-content allowed', 'Gemlatch', node('model-response', {}, '',
+        node('message-content', {}, '',
+            node('tool-use', {}, '', node('span', {}, 'Connecting to Gemlatch')),
+        ),
+    )],
+    ['Assistant markdown prose inside message-content ignored', null, node('model-response', {}, '',
+        node('message-content', {}, '', node('p', {}, 'Connecting to Gemlatch')),
+    )],
+    ['User query mentioning Connecting to Gemlatch ignored', null, node('user-query', {}, 'Connecting to Gemlatch')],
+    ['Composer draft ignored', null, node('div', { contenteditable: 'true' }, 'Connecting to Gemlatch')],
+    ['Code block ignored', null, node('model-response', {}, '',
+        node('pre', {}, '', node('code', {}, 'Connecting to Gemlatch')),
+    )],
+    ['Hidden status ignored', null, node('model-response', {}, '',
+        node('div', { role: 'status', hidden: '' }, 'Connecting to Gemlatch'),
+    )],
+    ['Past tense Connected to Gemlatch ignored', null, node('model-response', {}, '',
+        node('div', { role: 'status' }, 'Connected to Gemlatch'),
+    )],
+    ['Stopped earlier turn ignored when latest turn moved on', null, node('main', {}, '',
+        node('model-response', {}, '', node('div', { role: 'status' }, 'Connecting to Gemlatch')),
+        node('model-response', {}, '', node('message-content', {}, '', node('p', {}, 'Working on task'))),
+    )],
+];
+for (const [name, expected, tree] of connectingFixtures) {
+    assert.equal(detectConnectingApp(node('body', {}, '', tree), visible), expected, name);
+}
+
+console.log(`${fixtures.length} approval-card fixtures, ${connectingFixtures.length} connecting-status fixtures, and full-reply fingerprint passed`);
