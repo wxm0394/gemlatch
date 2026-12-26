@@ -388,6 +388,15 @@ impl CdpClient {
         .await
     }
 
+    pub async fn reload(&self) -> Result<Value, CdpError> {
+        self.call(
+            "Page.reload",
+            json!({ "ignoreCache": false }),
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
     pub async fn bring_to_front(&self) -> Result<(), CdpError> {
         let _ = self
             .call("Page.bringToFront", json!({}), Duration::from_secs(5))
