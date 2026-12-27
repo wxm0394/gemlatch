@@ -357,6 +357,8 @@ async fn probe_page_inner(
                 }}
             }}
             const input = firstVis(sel.input);
+            // Guests get a composer too. The link in Google's header bar can be zero-size.
+            const guest = !!document.querySelector('#gb a[href^="https://accounts.google.com/ServiceLogin"]');
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
@@ -379,7 +381,7 @@ async fn probe_page_inner(
                 url,
                 page_lang: (() => {{ const l = document.documentElement && document.documentElement.lang ? String(document.documentElement.lang).trim() : ''; return l.length > 0 ? l : null; }})(),
                 ready_state: document.readyState || '',
-                logged_in: !loginRedirect && !!input,
+                logged_in: !loginRedirect && !guest && !!input,
                 login_redirect: loginRedirect,
                 captcha_required: captcha,
                 rate_limited: rateLimited,
