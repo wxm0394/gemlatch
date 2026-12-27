@@ -41,18 +41,17 @@ pub fn dom_error_code(err: &DomError) -> &'static str {
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 pub fn is_safe_local_path(path: &Path) -> bool {
@@ -64,17 +63,16 @@ pub fn is_safe_local_path(path: &Path) -> bool {
         return false;
     }
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let ancestors: Vec<&Path> = abs.ancestors().collect();
-    for candidate in ancestors.into_iter().rev() {
-        match fs::symlink_metadata(candidate) {
-            Ok(meta) => {
-                if is_reparse_or_symlink(&meta) {
-                    return false;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
-        }
+    if let Ok(meta) = fs::symlink_metadata(&abs)
+        && is_reparse_or_symlink(&meta)
+    {
+        return false;
+    }
+    if let Some(parent) = abs.parent()
+        && let Ok(meta) = fs::symlink_metadata(parent)
+        && is_reparse_or_symlink(&meta)
+    {
+        return false;
     }
     true
 }
