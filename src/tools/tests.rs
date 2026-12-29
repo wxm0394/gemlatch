@@ -387,8 +387,8 @@ mod mcp_tests {
 
         for (index, tool) in full_defs.iter().enumerate() {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], index < 5);
-            assert_eq!(wire["annotations"]["destructiveHint"], index >= 5);
+            assert_eq!(wire["annotations"]["readOnlyHint"], index < 6);
+            assert_eq!(wire["annotations"]["destructiveHint"], index >= 6);
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }
