@@ -1812,6 +1812,7 @@ fn build_item_delegate_options(
         require_task_id: allow_concurrent,
         base_head: pinned_base_head.map(str::to_owned),
         launch_stagger_ms,
+        fallback_account: None,
         cancel_token,
         dispatch_paused: None,
     };

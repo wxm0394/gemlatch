@@ -259,6 +259,15 @@ pub(super) struct AskArgs {
     /// Optional TOML file overriding built-in Gemini Web DOM selectors.
     #[arg(long)]
     pub(super) selectors: Option<PathBuf>,
+    /// Parse structured JSON patch edits from the reply and apply them atomically via local SandboxPath + SnapshotManager.
+    #[arg(long)]
+    pub(super) apply: bool,
+    /// Target workspace directory for --apply (defaults to current working directory).
+    #[arg(long)]
+    pub(super) workspace: Option<PathBuf>,
+    /// Repeatable local shell acceptance command to run after --apply (auto-rolls back snapshot on failure).
+    #[arg(long = "acceptance")]
+    pub(super) acceptance_commands: Vec<String>,
 }
 
 #[derive(Args)]
@@ -408,6 +417,9 @@ pub(super) struct DelegateArgs {
     /// Exit with code 14 if cross-review finds BLOCKER or CHANGES_REQUESTED.
     #[arg(long)]
     pub(super) fail_on_review_blocker: bool,
+    /// Secondary Google account index (e.g. 1 -> /u/1/ Helium) to fall back to in pure-CDP apply mode if primary times out or is rate-limited (or GEMLATCH_FALLBACK_ACCOUNT env).
+    #[arg(long)]
+    pub(super) fallback_account: Option<u32>,
 }
 
 #[derive(Args)]

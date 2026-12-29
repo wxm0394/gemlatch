@@ -7,7 +7,7 @@ use clap::Parser;
 use gemlatch::delegate::{
     AskOptions, BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_account_index,
-    parse_ask_timeout_sec, parse_web_model_candidates, run_ask, run_batch_cancel,
+    parse_ask_timeout_sec, parse_fallback_account, parse_web_model_candidates, run_ask, run_batch_cancel,
     run_batch_status, run_cleanup_chats, run_delegate, run_delegate_batch, run_delegate_worker,
     run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
     run_workspace_get, run_workspace_set, run_workspace_writes,
@@ -273,6 +273,9 @@ async fn main() {
                 keep_tab: args.keep_tab,
                 format,
                 selectors_path: args.selectors,
+                apply: args.apply,
+                workspace: args.workspace,
+                acceptance_commands: args.acceptance_commands,
             }))
             .await;
             std::process::exit(code);
@@ -409,6 +412,10 @@ async fn main() {
                 require_task_id: args.concurrent,
                 base_head: None,
                 launch_stagger_ms,
+                fallback_account: parse_fallback_account(
+                    args.fallback_account,
+                    std::env::var("GEMLATCH_FALLBACK_ACCOUNT").ok().as_deref(),
+                ),
                 cancel_token: None,
                 dispatch_paused: None,
             }))
