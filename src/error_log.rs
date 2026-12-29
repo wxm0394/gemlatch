@@ -29,7 +29,7 @@ pub fn dom_error_code(err: &DomError) -> &'static str {
         DomError::Selectors(_) => "selectors_error",
         DomError::InputNotFound => "input_not_found",
         DomError::MentionNotSelected(_) => "mention_not_selected",
-        DomError::SendFailed => "send_failed",
+        DomError::SendFailed(_) => "send_failed",
         DomError::DispatchBlocked(_) => "dispatch_blocked",
         DomError::ApprovalRequired { .. } => "approval_required",
         DomError::UiModeMismatch { .. } => "ui_mode_mismatch",
