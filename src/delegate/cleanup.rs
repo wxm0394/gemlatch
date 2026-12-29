@@ -257,25 +257,35 @@ async fn scroll_sidebar_down(cdp: &CdpClient) {
 
 async fn click_overlay_delete_button(cdp: &CdpClient) -> Result<bool, String> {
     let script = r#"(() => {
+        const isVis = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 || r.height <= 1) return false;
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+            if (parseFloat(st.opacity || '1') < 0.2) return false;
+            return true;
+        };
+        const labelOf = (el) => {
+            const clone = el.cloneNode(true);
+            for (const ic of clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]')) {
+                ic.remove();
+            }
+            return (clone.innerText || clone.textContent || el.getAttribute('aria-label') || '').trim();
+        };
         const isDeleteText = (txt) => /^(delete|删除)$/i.test((txt || '').trim());
-        const exact = document.querySelector('button[data-test-id="delete-button"]');
-        if (exact) {
-            const r = exact.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
+        for (const exact of document.querySelectorAll('button[data-test-id="delete-button"], [role="menuitem"][data-test-id="delete-button"]')) {
+            if (isVis(exact)) {
+                const r = exact.getBoundingClientRect();
                 return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
             }
-            exact.click();
-            return { found: true, clicked: true };
         }
-        const roots = document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container button');
+        const roots = document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container button, [role="menu"] [role="menuitem"], [role="menu"] button');
         for (const el of roots) {
-            if (isDeleteText(el.innerText || el.textContent)) {
+            if (!isVis(el)) continue;
+            if (isDeleteText(labelOf(el)) || isDeleteText(el.innerText || el.textContent)) {
                 const r = el.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) {
-                    return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-                }
-                el.click();
-                return { found: true, clicked: true };
+                return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
             }
         }
         return { found: false };
@@ -294,37 +304,56 @@ async fn click_overlay_delete_button(cdp: &CdpClient) -> Result<bool, String> {
     Ok(true)
 }
 
-async fn click_confirm_delete_dialog(cdp: &CdpClient) -> Result<bool, String> {
+async fn click_confirm_delete_dialog(cdp: &CdpClient) -> Result<(bool, String), String> {
     let script = r#"(() => {
-        const isDeleteText = (txt) => /^(delete|删除|确认删除)$/i.test((txt || '').trim());
-        const exact = document.querySelector('button[data-test-id="confirm-button"]');
-        if (exact) {
-            const r = exact.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
-                return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        const isVis = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 || r.height <= 1) return false;
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+            if (parseFloat(st.opacity || '1') < 0.2) return false;
+            return true;
+        };
+        const labelOf = (el) => {
+            const clone = el.cloneNode(true);
+            for (const ic of clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]')) {
+                ic.remove();
             }
-            exact.click();
-            return { found: true, clicked: true };
+            return (clone.innerText || clone.textContent || el.getAttribute('aria-label') || '').trim();
+        };
+        const isConfirmText = (txt) => /^(delete|删除|确认删除|confirm|确认)$/i.test((txt || '').trim());
+        for (const exact of document.querySelectorAll('button[data-test-id="confirm-button"], button[data-test-id="delete-confirm-button"]')) {
+            if (isVis(exact)) {
+                const r = exact.getBoundingClientRect();
+                return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, seen: '' };
+            }
         }
-        const dialogs = document.querySelectorAll('mat-dialog-container, [role="dialog"]');
+        const seen = [];
+        const dialogs = document.querySelectorAll('mat-dialog-container, mat-mdc-dialog-container, [role="dialog"], [role="alertdialog"]');
         for (const dlg of dialogs) {
+            if (!isVis(dlg)) continue;
             for (const btn of dlg.querySelectorAll('button')) {
-                if (isDeleteText(btn.innerText || btn.textContent)) {
+                if (!isVis(btn)) continue;
+                const lbl = labelOf(btn);
+                if (lbl && seen.length < 6) seen.push(lbl.slice(0, 32));
+                if (isConfirmText(lbl) || isConfirmText(btn.innerText || btn.textContent)) {
                     const r = btn.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) {
-                        return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-                    }
-                    btn.click();
-                    return { found: true, clicked: true };
+                    return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, seen: '' };
                 }
             }
         }
-        return { found: false };
+        return { found: false, seen: seen.join(', ') };
     })()"#;
     let val = cdp.eval_json(script).await.map_err(|e| e.to_string())?;
     let found = val.get("found").and_then(|v| v.as_bool()).unwrap_or(false);
+    let seen = val
+        .get("seen")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
     if !found {
-        return Ok(false);
+        return Ok((false, seen));
     }
     if let (Some(x), Some(y)) = (
         val.get("x").and_then(|v| v.as_f64()),
@@ -332,7 +361,7 @@ async fn click_confirm_delete_dialog(cdp: &CdpClient) -> Result<bool, String> {
     ) {
         cdp.mouse_click(x, y).await.map_err(|e| e.to_string())?;
     }
-    Ok(true)
+    Ok((true, seen))
 }
 
 async fn sidebar_still_contains_chat(cdp: &CdpClient, chat_id: &str) -> bool {
@@ -378,32 +407,45 @@ pub async fn delete_gemini_chat_via_cdp(
         return Ok(DeleteChatOutcome::NotFoundInSidebar);
     }
 
-    let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut clicked_delete = false;
     while tokio::time::Instant::now() < menu_deadline {
         if click_overlay_delete_button(cdp).await? {
             clicked_delete = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     if !clicked_delete {
         let _ = cdp.press_key("Escape", "Escape", 27).await;
         return Err("Delete menu item not found in Gemini sidebar overlay".into());
     }
 
-    let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut confirmed = false;
+    let mut last_seen = String::new();
     while tokio::time::Instant::now() < confirm_deadline {
-        if click_confirm_delete_dialog(cdp).await? {
+        let (ok, seen) = click_confirm_delete_dialog(cdp).await?;
+        if !seen.is_empty() {
+            last_seen = seen;
+        }
+        if ok {
             confirmed = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     if !confirmed {
         let _ = cdp.press_key("Escape", "Escape", 27).await;
-        return Err("Delete confirmation button not found in Gemini dialog".into());
+        return Err(if last_seen.is_empty() {
+            "Delete confirmation button not found in Gemini dialog".into()
+        } else {
+            format!(
+                "Delete confirmation button not found in Gemini dialog (visible buttons: {last_seen})"
+            )
+        });
     }
 
     let vanish_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
