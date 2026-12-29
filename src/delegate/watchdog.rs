@@ -135,14 +135,24 @@ enum StartError {
 impl StartError {
     fn from_dom(err: DomError) -> Self {
         match err {
-            DomError::ApprovalRequired {
-                url,
-                last_reply_preview,
-            } => Self::NeedsHuman {
-                block: HumanBlock::ApprovalCard,
-                url,
-                last_reply_preview,
-            },
+            ref approval @ DomError::ApprovalRequired { .. } => {
+                crate::error_log::record_dom_error("gemini_dom", approval);
+                let DomError::ApprovalRequired {
+                    url,
+                    last_reply_preview,
+                } = err
+                else {
+                    unreachable!()
+                };
+                Self::NeedsHuman {
+                    block: HumanBlock::ApprovalCard,
+                    url,
+                    last_reply_preview,
+                }
+            }
+            blocked @ DomError::DispatchBlocked(_) => {
+                Self::Delegate(classify_dom_error(blocked).with_send_phase("not_sent"))
+            }
             _ => Self::Delegate(classify_dom_error(err)),
         }
     }

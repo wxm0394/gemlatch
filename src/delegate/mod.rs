@@ -477,7 +477,10 @@ pub async fn probe_cdp_status(
     cdp_port: u16,
     selectors_path: Option<&Path>,
 ) -> Result<CdpProbeResult, String> {
-    let selectors = DomSelectors::load_optional(selectors_path).map_err(|err| err.to_string())?;
+    let selectors = DomSelectors::load_optional(selectors_path).map_err(|err| {
+        crate::error_log::record_dom_error("probe_cdp", &err);
+        err.to_string()
+    })?;
     let targets = match list_targets(cdp_port, Duration::from_secs(3)).await {
         Ok(t) => t,
         Err(err) => {
@@ -506,7 +509,10 @@ pub async fn probe_cdp_status(
         match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
             Ok(cdp) => match probe_page(&cdp, &selectors).await {
                 Ok(probe) => probe_result = Some(probe),
-                Err(err) => probe_error = Some(err.to_string()),
+                Err(err) => {
+                    crate::error_log::record_dom_error("probe_cdp", &err);
+                    probe_error = Some(err.to_string());
+                }
             },
             Err(err) => probe_error = Some(err.to_string()),
         }

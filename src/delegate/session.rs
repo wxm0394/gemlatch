@@ -155,6 +155,7 @@ pub(super) fn classify_http_error(err: &LocalHttpError, context: &str) -> Delega
 }
 
 pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
+    crate::error_log::record_dom_error("gemini_dom", &err);
     let kind = match &err {
         DomError::UiModeMismatch { .. }
         | DomError::ModelMismatch { .. }
