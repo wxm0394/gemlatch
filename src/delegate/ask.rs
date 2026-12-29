@@ -30,7 +30,7 @@ use super::{
 const DEFAULT_ASK_TIMEOUT_SEC: u64 = 180;
 const READY_WAIT_TIMEOUT_SEC: u64 = 30;
 const POLL_INTERVAL_MS: u64 = 1000;
-const STABLE_POLLS_REQUIRED: u8 = 2;
+const STABLE_POLLS_REQUIRED: u8 = 3;
 const STUCK_GENERATING_RELOAD_SEC: u64 = 60;
 const MAX_STUCK_RELOADS: u8 = 1;
 
@@ -136,7 +136,7 @@ impl AskReplyTracker {
             if !progressed {
                 self.stable_polls = self.stable_polls.saturating_add(1);
             } else {
-                self.stable_polls = 1;
+                self.stable_polls = 0;
             }
             if self.stable_polls >= STABLE_POLLS_REQUIRED {
                 return (true, false);
@@ -747,7 +747,7 @@ mod tests {
         probe.last_reply_fingerprint = 111;
         assert_eq!(tracker.observe(&probe, now), (false, false));
 
-        // Generation finished, first poll with final length -> wait 1 more poll to confirm settle.
+        // Generation finished, first poll with final length -> reset stability counter.
         probe.generating = false;
         probe.last_reply_len = 128;
         probe.last_reply_fingerprint = 222;
@@ -756,9 +756,19 @@ mod tests {
             (false, false)
         );
 
-        // Second consecutive identical poll -> settled!
+        // First and second unchanged polls -> still waiting to avoid mid-stream truncation.
         assert_eq!(
             tracker.observe(&probe, now + Duration::from_secs(2)),
+            (false, false)
+        );
+        assert_eq!(
+            tracker.observe(&probe, now + Duration::from_secs(3)),
+            (false, false)
+        );
+
+        // Third consecutive unchanged poll (3s silence) -> settled!
+        assert_eq!(
+            tracker.observe(&probe, now + Duration::from_secs(4)),
             (true, false)
         );
     }
