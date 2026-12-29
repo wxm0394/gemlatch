@@ -2955,6 +2955,7 @@ fn looks_like_gemini_web_error(text: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     lower.contains("i seem to be encountering an error")
+        || lower.contains("i encountered an error doing what you asked")
         || lower.contains("i'm having a hard time fulfilling your request")
         || lower.contains("i am having a hard time fulfilling your request")
         || lower.contains("i'm having trouble fulfilling your request")
