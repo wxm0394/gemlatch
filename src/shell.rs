@@ -119,6 +119,7 @@ pub(crate) async fn execute_configured(
     let timeout_ms = validate_arguments_with_limit(command, timeout_ms, max_timeout_ms)?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = build_command(command, shell)?;
+    process::apply_clean_subprocess_env(&mut invocation);
     invocation.current_dir(strip_verbatim_prefix(cwd));
     if let Some(path) = cargo_target_dir {
         invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));

@@ -145,7 +145,7 @@ pub fn validate_loopback_ws(ws_url: &str) -> Result<(), CdpError> {
     if authority.as_str().contains('@') {
         return Err(CdpError::NonLoopbackWs(ws_url.to_owned()));
     }
-    if matches!(authority.host(), "127.0.0.1" | "localhost") {
+    if matches!(authority.host(), "127.0.0.1" | "[::1]") {
         Ok(())
     } else {
         Err(CdpError::NonLoopbackWs(ws_url.to_owned()))

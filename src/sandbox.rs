@@ -624,6 +624,16 @@ pub fn is_sensitive_filename(path: &Path) -> bool {
         || lower.ends_with(".key")
         || lower == ".netrc"
         || lower == ".git-credentials"
+        || lower == ".npmrc"
+        || lower == ".pypirc"
+        || lower == ".dockercfg"
+        || lower == "credentials.json"
+        || lower == "kubeconfig"
+        || lower == "kubeconfig.yaml"
+        || lower == "kubeconfig.yml"
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".kdbx")
 }
 
 fn is_valid_alias(alias: &str) -> bool {
@@ -694,7 +704,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{SandboxError, SandboxPath};
+    use super::{SandboxError, SandboxPath, is_sensitive_filename};
 
     #[test]
     fn resolves_relative_and_chinese_paths() {
@@ -993,5 +1003,29 @@ mod tests {
         let readable = sandbox.resolve_existing_readable("link.png").unwrap();
         assert!(readable.in_extra_read_root);
         assert_eq!(readable.display_path, "@shots/a.png");
+    }
+
+    #[test]
+    fn sensitive_filename_blocks_common_credential_stores() {
+        for name in [
+            ".env",
+            ".npmrc",
+            ".pypirc",
+            ".dockercfg",
+            "credentials.json",
+            "kubeconfig",
+            "kubeconfig.yaml",
+            "kubeconfig.yml",
+            "cert.pfx",
+            "keystore.jks",
+            "vault.kdbx",
+        ] {
+            assert!(
+                is_sensitive_filename(Path::new(name)),
+                "expected {name} to be flagged as sensitive"
+            );
+        }
+        assert!(!is_sensitive_filename(Path::new("Cargo.toml")));
+        assert!(!is_sensitive_filename(Path::new("config.json")));
     }
 }

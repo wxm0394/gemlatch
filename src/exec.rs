@@ -444,6 +444,7 @@ impl AllowlistExecutor {
             });
         }
         let mut command = Command::new(&preset.program);
+        crate::process::apply_clean_subprocess_env(&mut command);
         command
             .args(&final_args)
             .current_dir(strip_verbatim_prefix(workdir))

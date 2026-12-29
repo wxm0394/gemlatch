@@ -27,6 +27,131 @@ use tokio_util::sync::CancellationToken;
 const HEAD_BYTES: usize = 8 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
+const CLEAN_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    // Core OS / locale / terminal
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    // Windows system essentials
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "PROGRAMDATA",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "SYSTEMDRIVE",
+    // Developer toolchains
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_TERM_COLOR",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "RUSTFLAGS",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "GOROOT",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "NODE_ENV",
+    "NVM_DIR",
+    "PNPM_HOME",
+    "JAVA_HOME",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "PKG_CONFIG_PATH",
+    "CMAKE_PREFIX_PATH",
+    // Desktop / XDG runtime
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    // Non-secret Git settings
+    "GIT_TERMINAL_PROMPT",
+    "GIT_PAGER",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+];
+
+/// Return whether an environment variable name is safe to forward to a child
+/// subprocess (`scoped_exec` / `shell_exec`).
+pub fn is_allowed_subprocess_env_key(key: &str, extra_passthrough: &[String]) -> bool {
+    if CLEAN_SUBPROCESS_ENV_KEYS
+        .iter()
+        .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    if key.len() >= 3 && key[..3].eq_ignore_ascii_case("LC_") {
+        return true;
+    }
+    extra_passthrough
+        .iter()
+        .any(|extra| !extra.is_empty() && key.eq_ignore_ascii_case(extra))
+}
+
+/// Clear inherited environment variables on `command` and forward only the
+/// explicit safe allowlist (plus any comma-separated variable names listed in
+/// `GEMLATCH_PASSTHROUGH_ENV`), preventing cloud credentials, API tokens, and
+/// `SSH_AUTH_SOCK` from leaking into `scoped_exec` / `shell_exec` subprocesses.
+pub fn apply_clean_subprocess_env(command: &mut Command) {
+    let extra: Vec<String> = std::env::var("GEMLATCH_PASSTHROUGH_ENV")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        if let Some(key_str) = key.to_str()
+            && is_allowed_subprocess_env_key(key_str, &extra)
+        {
+            command.env(key, value);
+        }
+    }
+}
+
 pub fn background_git() -> std::process::Command {
     #[cfg(windows)]
     {
@@ -619,5 +744,38 @@ mod tests {
         assert!(result.cancelled && !result.timed_out);
         assert_eq!(result.exit_code, None);
         assert!(result.stdout.is_empty());
+    }
+
+    #[test]
+    fn subprocess_env_allowlist_filters_secrets_and_keeps_toolchain_vars() {
+        let extra = vec!["CUSTOM_BUILD_FLAG".to_owned()];
+        for allowed in [
+            "PATH",
+            "HOME",
+            "CARGO_TARGET_DIR",
+            "LC_ALL",
+            "lc_ctype",
+            "CUSTOM_BUILD_FLAG",
+        ] {
+            assert!(
+                is_allowed_subprocess_env_key(allowed, &extra),
+                "expected {allowed} to be allowed"
+            );
+        }
+        for blocked in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "SSH_AUTH_SOCK",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "DATABASE_URL",
+        ] {
+            assert!(
+                !is_allowed_subprocess_env_key(blocked, &extra),
+                "expected {blocked} to be blocked"
+            );
+        }
     }
 }
