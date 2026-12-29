@@ -16,6 +16,7 @@
     "div[role=\"textbox\"][contenteditable=\"true\"]"
   ],
   "mentionChipSelectors": [
+    "[data-lexical-editor=\"true\"] strong[data-lexical-text=\"true\"]",
     "[data-at-mention-chip=\"true\"]",
     "[data-chip-raw-text]",
     ".inline-chip-pill",

@@ -362,4 +362,29 @@ assert.equal(
     true,
 );
 
+// Lexical renders typed text as a span and a selected mention as a strong node (#68).
+function lexicalSelected(tag, text, { outside = false, hidden = false, lexical = true } = {}) {
+    const token = new Element(tag, { 'data-lexical-text': 'true', ...(hidden ? { hidden } : {}) }, text);
+    const paragraph = new Element('p', {}, '', [
+        ...(outside ? [] : [token]),
+        new Element('span', { 'data-lexical-text': 'true' }, ' '),
+    ]);
+    const input = new Element('div', {
+        role: 'textbox', contenteditable: 'true', 'data-lexical-editor': String(lexical),
+    }, '', [paragraph]);
+    const form = new Element('form', {}, '', [input, ...(outside ? [token] : [])]);
+    return makeHarness(form).isMentionChipSelected(
+        fixture.inputSelectors, fixture.mentionChipSelectors, 'Gemlatch',
+    );
+}
+
+assert.equal(lexicalSelected('span', '@Gemlatch'), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch'), true);
+assert.equal(lexicalSelected('strong', '@gemlatch'), true);
+assert.equal(lexicalSelected('strong', 'Gemlatch'), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch Extra'), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch', { outside: true }), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch', { hidden: true }), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch', { lexical: false }), false);
+
 console.log('Gemini mention v2 fixtures passed');

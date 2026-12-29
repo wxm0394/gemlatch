@@ -518,6 +518,13 @@ function isMentionChipSelected(inputSelectors, chipSelectors, target) {
                 if (el.getAttribute?.('contenteditable') === 'true') continue;
                 if (el.contains?.(input)) continue;
                 if (!isVis(el) || el.closest?.('[hidden],[aria-hidden="true"],[inert]')) continue;
+                // Lexical uses ordinary bold text for selected mentions. Do not apply
+                // the looser toolbar-chip matching rules to formatted editor text.
+                if (el.matches('strong[data-lexical-text="true"]')) {
+                    if (el.closest('[data-lexical-editor="true"]') === input
+                        && normalizeMentionText(el.innerText).toLowerCase() === '@' + needle) return true;
+                    continue;
+                }
                 if (chipMatches(el)) return true;
             }
         }

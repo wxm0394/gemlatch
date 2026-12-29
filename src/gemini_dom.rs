@@ -117,6 +117,7 @@ impl Default for DomSelectors {
                 "gem-menu-item".into(),
             ],
             mention_chip: vec![
+                "[data-lexical-editor=\"true\"] strong[data-lexical-text=\"true\"]".into(),
                 "[data-at-mention-chip=\"true\"]".into(),
                 "[data-chip-raw-text]".into(),
                 ".inline-chip-pill".into(),
@@ -2106,6 +2107,13 @@ attachment_preview = [".my-preview"]
                 .mention_chip
                 .iter()
                 .any(|s| s == ".inline-chip-pill")
+        );
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gemini-mention-v2.json")).unwrap();
+        assert_eq!(
+            fixture["mentionChipSelectors"],
+            serde_json::json!(defaults.mention_chip)
         );
 
         let dir = tempfile::tempdir().unwrap();
