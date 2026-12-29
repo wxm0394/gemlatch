@@ -101,6 +101,16 @@ const CLEAN_SUBPROCESS_ENV_KEYS: &[&str] = &[
     "XDG_DATA_HOME",
     "DISPLAY",
     "WAYLAND_DISPLAY",
+    // Proxy & CA bundle settings (matched case-insensitively so both http_proxy and HTTP_PROXY pass)
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
     // Non-secret Git settings
     "GIT_TERMINAL_PROMPT",
     "GIT_PAGER",
@@ -131,7 +141,25 @@ pub fn is_allowed_subprocess_env_key(key: &str, extra_passthrough: &[String]) ->
 /// explicit safe allowlist (plus any comma-separated variable names listed in
 /// `GEMLATCH_PASSTHROUGH_ENV`), preventing cloud credentials, API tokens, and
 /// `SSH_AUTH_SOCK` from leaking into `scoped_exec` / `shell_exec` subprocesses.
+fn parse_inherit_env_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Return whether `GEMLATCH_INHERIT_ENV` escape hatch is enabled (full parent
+/// environment inheritance for troubleshooting).
+pub fn subprocess_env_inherit_enabled() -> bool {
+    parse_inherit_env_flag(std::env::var("GEMLATCH_INHERIT_ENV").ok().as_deref())
+}
+
 pub fn apply_clean_subprocess_env(command: &mut Command) {
+    if subprocess_env_inherit_enabled() {
+        return;
+    }
     let extra: Vec<String> = std::env::var("GEMLATCH_PASSTHROUGH_ENV")
         .ok()
         .map(|raw| {
@@ -755,6 +783,19 @@ mod tests {
             "CARGO_TARGET_DIR",
             "LC_ALL",
             "lc_ctype",
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
             "CUSTOM_BUILD_FLAG",
         ] {
             assert!(
@@ -762,6 +803,12 @@ mod tests {
                 "expected {allowed} to be allowed"
             );
         }
+        assert!(parse_inherit_env_flag(Some("1")));
+        assert!(parse_inherit_env_flag(Some("true")));
+        assert!(parse_inherit_env_flag(Some("YES")));
+        assert!(!parse_inherit_env_flag(None));
+        assert!(!parse_inherit_env_flag(Some("0")));
+        assert!(!parse_inherit_env_flag(Some("false")));
         for blocked in [
             "AWS_SECRET_ACCESS_KEY",
             "GITHUB_TOKEN",
