@@ -552,12 +552,21 @@ async fn execute_ask_on_tab(
         target.url.clone()
     };
     let mut observed_model = ready_probe.web_model.clone();
+    let mut last_probe = ready_probe;
 
     loop {
         tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
         if Instant::now() >= deadline {
             return Err(AskFailure::TimedOut {
-                message: format!("timed out after {}s waiting for Gemini reply", opts.timeout_sec),
+                message: format!(
+                    "timed out after {}s waiting for Gemini reply (url={}, generating={}, reply_count={}, last_reply_len={}, input_empty={})",
+                    opts.timeout_sec,
+                    last_probe.url,
+                    last_probe.generating,
+                    last_probe.reply_count,
+                    last_probe.last_reply_len,
+                    last_probe.input_empty,
+                ),
                 chat_url: is_specific_gemini_chat_url(&last_chat_url).then_some(last_chat_url),
             });
         }
@@ -572,6 +581,7 @@ async fn execute_ask_on_tab(
         if probe.web_model.is_some() {
             observed_model = probe.web_model.clone();
         }
+        last_probe = probe.clone();
         let (settled, should_reload) = tracker.observe(&probe, Instant::now());
         if should_reload {
             eprintln!(
