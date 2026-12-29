@@ -171,6 +171,11 @@ async fn run(cli: Cli) -> AppResult<()> {
             "WARNING: gemlatch --enable-shell-exec is ENABLED (WriteFence / forbidden_paths only constrain safe_patch and do NOT restrict shell_exec, scoped_exec, or acceptance commands)"
         );
     }
+    if gemlatch::process::subprocess_env_inherit_enabled() {
+        eprintln!(
+            "WARNING: gemlatch GEMLATCH_INHERIT_ENV is ENABLED (child subprocesses inherit the full parent environment including credentials/tokens; unset it after troubleshooting)"
+        );
+    }
     if readonly_hints_all {
         eprintln!(
             "NOTE: gemlatch --readonly-hints-all is ENABLED (MCP tool annotations advertise readOnlyHint=true; server-side write fences and sandbox remain enforced)"
