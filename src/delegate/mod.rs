@@ -1,5 +1,6 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
 mod ask;
+mod cdp_apply;
 pub mod attach;
 mod batch;
 mod cache;
@@ -31,6 +32,7 @@ pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};
 pub use ask::{AskOptions, parse_account_index, parse_ask_timeout_sec, run_ask};
+pub use cdp_apply::parse_fallback_account;
 pub use session::{
     gemini_app_url_for_account, gemini_tab_urls_match, gemini_url_account_index,
     is_specific_gemini_chat_url,
@@ -363,6 +365,8 @@ pub struct DelegateOptions {
     pub base_head: Option<String>,
     #[serde(default)]
     pub launch_stagger_ms: u64,
+    #[serde(default)]
+    pub fallback_account: Option<u32>,
     #[serde(skip)]
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     #[serde(skip)]
@@ -893,6 +897,34 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
     let delete_chat_after = opts.delete_chat_after && !opts.continue_chat;
     let cleanup_cdp_port = opts.cdp_port;
+    let fallback_request = opts
+        .fallback_account
+        .filter(|_| !opts.continue_chat && opts.managed.is_none())
+        .map(|acct| {
+            let workspace = opts
+                .workspace
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let context_files = cdp_apply::resolve_context_paths(&workspace, &opts.context_files);
+            cdp_apply::CdpApplyRequest {
+                prompt: opts.prompt.clone(),
+                constraints: opts.constraints.clone(),
+                acceptance_criteria: opts.acceptance_criteria.clone(),
+                acceptance_commands: opts.acceptance_commands.clone(),
+                workspace,
+                context_files,
+                account: Some(acct),
+                cdp_port: opts.cdp_port,
+                tab_url: None,
+                // Keep secondary account on its native default model (e.g. Helium) without switching primary Neon.
+                web_model_candidates: Vec::new(),
+                timeout_sec: opts.timeout_sec.min(300),
+                delete_chat_after,
+                keep_tab: false,
+                format,
+                selectors_path: opts.selectors_path.clone(),
+            }
+        });
     let minimum = if opts.detach { 112 } else { 40 };
     if opts.max_stdout_bytes < minimum {
         eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
@@ -921,6 +953,16 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     };
     match result {
         Ok(Some(report)) => {
+            if report.exit_code == EXIT_TIMED_OUT
+                && let Some(req) = fallback_request
+            {
+                let acct = req.account.unwrap_or(1);
+                eprintln!(
+                    "[GemLatch] Primary account timed out (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP apply mode...",
+                    report.exit_code
+                );
+                return Box::pin(cdp_apply::run_cdp_apply_flow(req)).await;
+            }
             if report.exit_code == EXIT_COMPLETED
                 && let Some((ref ws, ref key)) = cache_ctx
             {
@@ -933,6 +975,9 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 match cleanup::delete_chat_after_delegate(cleanup_cdp_port, chat_url).await {
                     Ok(cleanup::DeleteChatOutcome::Deleted) => {
                         eprintln!("[GemLatch] Deleted Gemini chat after completion.");
+                        if let Some(ref tid) = report.target_id {
+                            watchdog::close_leaked_tab_if_safe(cleanup_cdp_port, tid).await;
+                        }
                     }
                     Ok(cleanup::DeleteChatOutcome::NotFoundInSidebar) => {}
                     Err(err) => {
@@ -945,6 +990,15 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         }
         Ok(None) => EXIT_COMPLETED,
         Err(err) => {
+            if matches!(err.kind, DelegateErrorKind::RateLimited)
+                && let Some(req) = fallback_request
+            {
+                let acct = req.account.unwrap_or(1);
+                eprintln!(
+                    "[GemLatch] Primary account rate-limited; falling back to secondary account /u/{acct}/ pure-CDP apply mode..."
+                );
+                return Box::pin(cdp_apply::run_cdp_apply_flow(req)).await;
+            }
             eprintln!("gemlatch delegate: {}", err.message);
             if format == OutputFormat::Json {
                 let detail = emit_error_json(&err);

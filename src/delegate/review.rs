@@ -272,6 +272,7 @@ pub(super) async fn run_cross_review(
         require_task_id: primary_opts.require_task_id,
         base_head: None,
         launch_stagger_ms: 0,
+        fallback_account: None,
         cancel_token: primary_opts.cancel_token.clone(),
         dispatch_paused: primary_opts.dispatch_paused.clone(),
     };

@@ -264,6 +264,7 @@ mod tests {
             require_task_id: false,
             base_head: None,
             launch_stagger_ms: 0,
+            fallback_account: None,
             cancel_token: None,
             dispatch_paused: None,
         }

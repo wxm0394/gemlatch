@@ -47,19 +47,22 @@ pub struct AskOptions {
     pub keep_tab: bool,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+    pub apply: bool,
+    pub workspace: Option<PathBuf>,
+    pub acceptance_commands: Vec<String>,
 }
 
 #[derive(Debug)]
-struct AskResult {
-    account: u32,
-    chat_url: String,
-    web_model: Option<String>,
-    elapsed_ms: u64,
-    chat_deleted: bool,
-    reply: String,
+pub(super) struct AskResult {
+    pub(super) account: u32,
+    pub(super) chat_url: String,
+    pub(super) web_model: Option<String>,
+    pub(super) elapsed_ms: u64,
+    pub(super) chat_deleted: bool,
+    pub(super) reply: String,
 }
 
-enum AskFailure {
+pub(super) enum AskFailure {
     Delegate(DelegateError),
     TimedOut {
         message: String,
@@ -208,6 +211,30 @@ pub fn compose_ask_prompt(
 }
 
 pub async fn run_ask(opts: AskOptions) -> i32 {
+    if opts.apply {
+        let workspace = opts
+            .workspace
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        return super::cdp_apply::run_cdp_apply_flow(super::cdp_apply::CdpApplyRequest {
+            prompt: opts.prompt,
+            constraints: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            acceptance_commands: opts.acceptance_commands,
+            workspace,
+            context_files: opts.context_files,
+            account: opts.account,
+            cdp_port: opts.cdp_port,
+            tab_url: opts.tab_url,
+            web_model_candidates: opts.web_model_candidates,
+            timeout_sec: opts.timeout_sec,
+            delete_chat_after: opts.delete_chat_after,
+            keep_tab: opts.keep_tab,
+            format: opts.format,
+            selectors_path: opts.selectors_path,
+        })
+        .await;
+    }
     match execute_ask(&opts).await {
         Ok(res) => {
             match opts.format {
@@ -419,7 +446,7 @@ async fn select_or_open_ask_tab(
     Ok((tab, true, lease))
 }
 
-async fn execute_ask(opts: &AskOptions) -> Result<AskResult, AskFailure> {
+pub(super) async fn execute_ask(opts: &AskOptions) -> Result<AskResult, AskFailure> {
     let started = Instant::now();
     let full_prompt =
         compose_ask_prompt(&opts.prompt, &opts.context_files).map_err(AskFailure::Delegate)?;
