@@ -280,6 +280,26 @@ fn check_probe_blockers(probe: &PageProbe) -> Result<(), DelegateError> {
     Ok(())
 }
 
+fn check_account_match(
+    requested_account: Option<u32>,
+    observed_url: &str,
+) -> Result<(), DelegateError> {
+    let Some(expected) = requested_account else {
+        return Ok(());
+    };
+    if let Some(actual) = gemini_url_account_index(observed_url)
+        && actual != expected
+    {
+        return Err(DelegateError::new(
+            DelegateErrorKind::LocalError,
+            format!(
+                "requested --account {expected} (/u/{expected}/), but Gemini Web redirected to /u/{actual}/ ({observed_url}); sign in to that secondary Google account in the debug browser profile first"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn select_or_open_ask_tab(
     cdp_port: u16,
     targets: &[CdpTarget],
@@ -522,6 +542,10 @@ async fn execute_ask_on_tab(
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
 
+    if opts.tab_url.is_none() {
+        check_account_match(opts.account, &ready_probe.url).map_err(AskFailure::Delegate)?;
+    }
+
     if !opts.web_model_candidates.is_empty() {
         let selected = ensure_web_model_candidates(&cdp, selectors, &opts.web_model_candidates)
             .await
@@ -759,5 +783,16 @@ mod tests {
             ),
             (false, false)
         );
+    }
+
+    #[test]
+    fn check_account_match_rejects_redirect_to_wrong_account() {
+        assert!(check_account_match(None, "https://gemini.google.com/u/0/app?hl=en").is_ok());
+        assert!(check_account_match(Some(0), "https://gemini.google.com/app?hl=en").is_ok());
+        assert!(check_account_match(Some(1), "https://gemini.google.com/u/1/app?hl=en").is_ok());
+        let err = check_account_match(Some(1), "https://gemini.google.com/u/0/app?hl=en")
+            .expect_err("must reject redirect from /u/1/ to /u/0/");
+        assert!(err.message.contains("requested --account 1"), "{}", err.message);
+        assert!(err.message.contains("/u/0/"), "{}", err.message);
     }
 }
