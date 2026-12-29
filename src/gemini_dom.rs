@@ -330,7 +330,7 @@ async fn probe_page_inner(
             const url = location.href || '';
             const lowerUrl = url.toLowerCase();
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
-            const hasCaptchaFrame = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]');
+            const hasCaptchaFrame = Array.from(document.querySelectorAll('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]')).some(isVis);
             const isSorryUrl = lowerUrl.includes('/sorry/');
             const alertNodes = Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
                 .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'));
