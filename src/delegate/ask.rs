@@ -671,6 +671,7 @@ mod tests {
             last_reply_preview: String::new(),
             ui_mode: None,
             web_model: Some("Helium".into()),
+            connecting_to_app: None,
         }
     }
 

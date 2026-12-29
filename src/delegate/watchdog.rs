@@ -1638,6 +1638,12 @@ try {
     }
 }
 
+fn has_successful_business_tool(hb: &McpHeartbeat) -> bool {
+    hb.recent_tools
+        .iter()
+        .any(|rec| rec.ok && rec.tool != "get_pending_task" && rec.tool != "report_task_done")
+}
+
 struct ConnectingStallTracker {
     threshold: Option<Duration>,
     since: Option<Instant>,
@@ -1673,9 +1679,7 @@ impl ConnectingStallTracker {
         now: Instant,
     ) -> Option<String> {
         let has_business_tool = envelope.is_some_and(|env| {
-            env.mcp_heartbeat
-                .first_successful_business_tool_at
-                .is_some()
+            has_successful_business_tool(&env.mcp_heartbeat)
         });
         if has_new_reply || has_business_tool {
             self.since = None;
@@ -2342,10 +2346,7 @@ async fn watchdog_loop(
             let still_idle = latest_env.as_ref().or(envelope).is_none_or(|env| {
                 env.mcp_heartbeat.in_flight_calls == 0
                     && env.mcp_heartbeat.acceptance_in_flight == 0
-                    && env
-                        .mcp_heartbeat
-                        .first_successful_business_tool_at
-                        .is_none()
+                    && !has_successful_business_tool(&env.mcp_heartbeat)
             });
             if still_idle {
                 let task_claimed = latest_env
@@ -2397,9 +2398,7 @@ async fn watchdog_loop(
                         url,
                         last_reply_preview,
                     }) => {
-                        if !page.observe_chat_url(&url, None, session, last_saved_url) {
-                            continue;
-                        }
+                        page.observe_chat_url(&url, session, last_saved_url);
                         let fb =
                             available_reply(&last_reply_preview, saved_partial_reply.as_deref());
                         return Ok(page
