@@ -1949,6 +1949,74 @@ impl StuckStreamMonitor {
     }
 }
 
+fn parse_blank_chat_stall_sec_from(raw: Option<&str>) -> Option<Duration> {
+    let secs = match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => return None,
+        Some(v) => v.clamp(15, 600),
+        None => 60,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+fn parse_blank_chat_stall_sec() -> Option<Duration> {
+    parse_blank_chat_stall_sec_from(std::env::var("GEMLATCH_BLANK_CHAT_STALL_SEC").ok().as_deref())
+}
+
+/// Detects a brand-new chat tab stuck on a non-specific `/app` URL in `generating=true`
+/// with 0 replies, 0 MCP calls, and no "Connecting to ..." banner (which falls between
+/// `StuckStreamMonitor` and `ConnectingStallTracker`) so the task fails fast for retry
+/// instead of waiting 400+ seconds for the gateway zombie reaper.
+struct BlankNewChatStallTracker {
+    threshold: Option<Duration>,
+    stuck_since: Option<Instant>,
+}
+
+impl BlankNewChatStallTracker {
+    fn new(threshold: Option<Duration>) -> Self {
+        Self {
+            threshold,
+            stuck_since: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stuck_since = None;
+    }
+
+    fn threshold_secs(&self) -> u64 {
+        self.threshold.map_or(0, |d| d.as_secs())
+    }
+
+    fn observe(
+        &mut self,
+        now: Instant,
+        probe: &PageProbe,
+        heartbeat: Option<&McpHeartbeat>,
+    ) -> bool {
+        let Some(threshold) = self.threshold else {
+            return false;
+        };
+        let mcp_idle_zero = heartbeat.is_none_or(|hb| {
+            hb.total_calls_for_task == 0
+                && hb.in_flight_calls == 0
+                && hb.acceptance_in_flight == 0
+        });
+        let is_blank_generating = probe.generating
+            && !probe.approval_card_visible
+            && probe.connecting_to_app.is_none()
+            && !is_specific_gemini_chat_url(&probe.url)
+            && probe.reply_count == 0
+            && probe.last_reply_len == 0
+            && mcp_idle_zero;
+        if !is_blank_generating {
+            self.stuck_since = None;
+            return false;
+        }
+        let since = *self.stuck_since.get_or_insert(now);
+        now.duration_since(since) >= threshold
+    }
+}
+
 /// Wall time identifies the phase start; monotonic time enforces the frozen deadline.
 struct AcceptanceDeadline {
     execution: Instant,
@@ -2059,6 +2127,7 @@ async fn watchdog_loop(
     let mut round_deadline = deadline.execution;
     let mut consecutive_auto_allows: u32 = 0;
     let mut stuck_monitor = StuckStreamMonitor::new(parse_stuck_reload_sec(), 2);
+    let mut blank_chat_stall = BlankNewChatStallTracker::new(parse_blank_chat_stall_sec());
 
     loop {
         let iter_started = Instant::now();
@@ -2183,6 +2252,7 @@ async fn watchdog_loop(
                         tokio::time::sleep(Duration::from_millis(800)).await;
                         stability.reset_idle();
                         stuck_monitor.reset();
+                        blank_chat_stall.reset();
                         continue;
                     }
                 }
@@ -2235,6 +2305,7 @@ async fn watchdog_loop(
                         );
                         stability.reset_idle();
                         stuck_monitor.reset();
+                        blank_chat_stall.reset();
                         continue;
                     }
                 }
@@ -2416,6 +2487,57 @@ async fn watchdog_loop(
         let marked =
             read_only && stability.marked_ready(&probe, nonce, has_new_reply && !heartbeat_active);
         if !stable && !marked {
+            if blank_chat_stall.observe(now, &probe, envelope.map(|env| &env.mcp_heartbeat)) {
+                let path = format!("/local/tasks/{}", page.task_id);
+                let latest_env = Box::pin(get_json::<TaskEnvelope>(
+                    page.opts.port,
+                    &path,
+                    Duration::from_millis(500),
+                ))
+                .await
+                .ok();
+                if let Some(env) = &latest_env
+                    && env.task.status.is_terminal()
+                {
+                    return Ok(build_final_report(
+                        &page.report_context(Some(env)),
+                        env.task.status,
+                        saved_partial_reply,
+                        None,
+                    )
+                    .await);
+                }
+                let still_zero_mcp = latest_env.as_ref().or(envelope).is_none_or(|env| {
+                    env.mcp_heartbeat.total_calls_for_task == 0
+                        && env.mcp_heartbeat.in_flight_calls == 0
+                        && env.mcp_heartbeat.acceptance_in_flight == 0
+                });
+                if still_zero_mcp {
+                    let secs = blank_chat_stall.threshold_secs();
+                    eprintln!(
+                        "[GemLatch] Gemini Web stayed on blank new-chat page ({}) with generating=true, 0 replies, 0 MCP calls for {}s; stopping wedged turn and failing fast for retry...",
+                        probe.url, secs
+                    );
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        click_stop_and_wait_idle(
+                            &page.cdp,
+                            page.selectors,
+                            &page.current_url,
+                            Duration::from_secs(3),
+                        ),
+                    )
+                    .await;
+                    return Ok(finish_blank_chat_stall(
+                        &page,
+                        latest_env.as_ref().or(envelope),
+                        fallback,
+                        secs,
+                    )
+                    .await);
+                }
+                blank_chat_stall.reset();
+            }
             if stuck_monitor.observe(now, &probe, envelope.map(|env| &env.mcp_heartbeat)) {
                 eprintln!(
                     "[GemLatch] Gemini Web tab appears stuck generating/connecting with no DOM or MCP progress for {}s on {}; reloading tab ({}/{})...",
@@ -2653,6 +2775,41 @@ async fn finish_timeout(
                 abort_inflight: true,
                 actual_model: page.web_meta.web_model.as_deref(),
                 error_code: Some(error_code),
+                duration_ms: Some(page.started.elapsed().as_millis() as u64),
+                ..FinalizeRemoteInput::new(TaskStatus::TimedOut, &reason)
+            }
+        ),
+        tokio::time::timeout(Duration::from_secs(1), page.capture_reply(fallback)),
+    );
+    let report = build_final_report(
+        &page.report_context(env),
+        TaskStatus::TimedOut,
+        Some(reply.unwrap_or_else(|_| fallback.into())),
+        Some(reason),
+    )
+    .await;
+    confirmed_report(report, confirmation)
+}
+
+async fn finish_blank_chat_stall(
+    page: &DelegatePage<'_>,
+    env: Option<&TaskEnvelope>,
+    fallback: &str,
+    stall_secs: u64,
+) -> DelegateReport {
+    let reason = format!(
+        "Gemini Web stayed on a blank new-chat page (generating=true, 0 replies, 0 MCP calls) for {stall_secs}s without creating a chat session; failed fast for retry"
+    );
+    let blockers = [reason.clone()];
+    let (confirmation, reply) = tokio::join!(
+        finalize_remote(
+            page.opts.port,
+            page.task_id,
+            FinalizeRemoteInput {
+                blockers: &blockers,
+                abort_inflight: true,
+                actual_model: page.web_meta.web_model.as_deref(),
+                error_code: Some("blank_chat_stalled"),
                 duration_ms: Some(page.started.elapsed().as_millis() as u64),
                 ..FinalizeRemoteInput::new(TaskStatus::TimedOut, &reason)
             }
@@ -3170,7 +3327,8 @@ mod tests {
 
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
-        StuckStreamMonitor, parse_stuck_reload_sec_from,
+        BlankNewChatStallTracker, StuckStreamMonitor, parse_blank_chat_stall_sec_from,
+        parse_stuck_reload_sec_from,
         TaskStatus, auto_allow_readonly_enabled, classify_fallback_reply, desktop_notify_disabled,
         interactive_ready_required_streak, local_acceptance_enabled, looks_like_gemini_web_error,
         looks_like_mcp_disconnected, looks_like_tool_call_limit, nudge_prompt_for_reply,
@@ -3682,5 +3840,55 @@ mod tests {
         };
         assert!(!monitor.observe(t0 + Duration::from_secs(300), &bare, Some(&hb)));
         assert_eq!(monitor.reloads_done(), 0);
+    }
+
+    #[test]
+    fn blank_chat_stall_sec_parser_handles_disable_clamp_and_default() {
+        assert_eq!(parse_blank_chat_stall_sec_from(None), Some(Duration::from_secs(60)));
+        assert_eq!(parse_blank_chat_stall_sec_from(Some("0")), None);
+        assert_eq!(parse_blank_chat_stall_sec_from(Some("5")), Some(Duration::from_secs(15)));
+        assert_eq!(parse_blank_chat_stall_sec_from(Some("90")), Some(Duration::from_secs(90)));
+        assert_eq!(parse_blank_chat_stall_sec_from(Some("2000")), Some(Duration::from_secs(600)));
+        assert_eq!(parse_blank_chat_stall_sec_from(Some("bad")), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn blank_new_chat_stall_tracker_triggers_on_bare_generating_and_resets_on_progress() {
+        let mut tracker = BlankNewChatStallTracker::new(Some(Duration::from_secs(60)));
+        let t0 = Instant::now();
+        let blank_probe = PageProbe {
+            url: "https://gemini.google.com/app?hl=en".into(),
+            generating: true,
+            reply_count: 0,
+            last_reply_len: 0,
+            ..Default::default()
+        };
+        let zero_hb = McpHeartbeat::default();
+
+        // Starts timer at t0, does not trigger before threshold.
+        assert!(!tracker.observe(t0, &blank_probe, Some(&zero_hb)));
+        assert!(!tracker.observe(t0 + Duration::from_secs(59), &blank_probe, Some(&zero_hb)));
+        // Triggers once >= 60s elapsed on blank generating page with 0 MCP calls.
+        assert!(tracker.observe(t0 + Duration::from_secs(60), &blank_probe, Some(&zero_hb)));
+
+        // Any chat URL creation, reply, MCP call, or Connecting banner resets the timer.
+        let chat_probe = PageProbe {
+            url: "https://gemini.google.com/app/abc123456789?hl=en".into(),
+            ..blank_probe.clone()
+        };
+        assert!(!tracker.observe(t0 + Duration::from_secs(61), &chat_probe, Some(&zero_hb)));
+
+        assert!(!tracker.observe(t0 + Duration::from_secs(62), &blank_probe, Some(&zero_hb)));
+        let active_hb = McpHeartbeat {
+            total_calls_for_task: 1,
+            ..Default::default()
+        };
+        assert!(!tracker.observe(t0 + Duration::from_secs(125), &blank_probe, Some(&active_hb)));
+
+        let connecting_probe = PageProbe {
+            connecting_to_app: Some("GemLatch".into()),
+            ..blank_probe.clone()
+        };
+        assert!(!tracker.observe(t0 + Duration::from_secs(130), &connecting_probe, Some(&zero_hb)));
     }
 }
