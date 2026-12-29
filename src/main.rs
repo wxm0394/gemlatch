@@ -166,6 +166,11 @@ async fn run(cli: Cli) -> AppResult<()> {
             "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
         );
     }
+    if allow_shell_exec {
+        eprintln!(
+            "WARNING: gemlatch --enable-shell-exec is ENABLED (WriteFence / forbidden_paths only constrain safe_patch and do NOT restrict shell_exec, scoped_exec, or acceptance commands)"
+        );
+    }
     if readonly_hints_all {
         eprintln!(
             "NOTE: gemlatch --readonly-hints-all is ENABLED (MCP tool annotations advertise readOnlyHint=true; server-side write fences and sandbox remain enforced)"
