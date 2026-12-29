@@ -933,6 +933,9 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 match cleanup::delete_chat_after_delegate(cleanup_cdp_port, chat_url).await {
                     Ok(cleanup::DeleteChatOutcome::Deleted) => {
                         eprintln!("[GemLatch] Deleted Gemini chat after completion.");
+                        if let Some(ref tid) = report.target_id {
+                            watchdog::close_leaked_tab_if_safe(cleanup_cdp_port, tid).await;
+                        }
                     }
                     Ok(cleanup::DeleteChatOutcome::NotFoundInSidebar) => {}
                     Err(err) => {

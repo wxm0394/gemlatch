@@ -1137,6 +1137,7 @@ pub(super) async fn execute_prepared(
         }
     };
     let cdp_dispatch_wait_ms = dispatch_wait_started.elapsed().as_millis() as u64;
+    let target_id = target.id.clone();
     let mut session_state = page.session(target.id);
     let mut last_saved_url = if is_specific_gemini_chat_url(&session_state.chat_url) {
         session_state.chat_url.clone()
@@ -1153,14 +1154,33 @@ pub(super) async fn execute_prepared(
     }
 
     let generation_started = Instant::now();
-    let mut report = Box::pin(watchdog_loop(
+    let mut report = match Box::pin(watchdog_loop(
         page,
         baseline,
         submitted.seq,
         &mut session_state,
         &mut last_saved_url,
     ))
-    .await?;
+    .await
+    {
+        Ok(report) => {
+            if opened_new_tab
+                && matches!(
+                    report.status,
+                    TaskStatus::TimedOut | TaskStatus::Failed | TaskStatus::Cancelled
+                )
+            {
+                close_leaked_tab_if_safe(opts.cdp_port, &target_id).await;
+            }
+            report
+        }
+        Err(err) => {
+            if opened_new_tab {
+                close_leaked_tab_if_safe(opts.cdp_port, &target_id).await;
+            }
+            return Err(err);
+        }
+    };
     let generation_elapsed_ms = generation_started.elapsed().as_millis() as u64;
     report.metrics.cdp_dispatch_wait_ms = cdp_dispatch_wait_ms;
     report.metrics.generation_ms =
@@ -1949,11 +1969,21 @@ impl StuckStreamMonitor {
     }
 }
 
+pub(super) async fn close_leaked_tab_if_safe(cdp_port: u16, target_id: &str) {
+    let Ok(targets) = list_targets(cdp_port, Duration::from_secs(2)).await else {
+        return;
+    };
+    let page_count = targets.iter().filter(|t| t.target_type == "page").count();
+    if page_count >= 2 && targets.iter().any(|t| t.id == target_id) {
+        let _ = close_tab(cdp_port, target_id, Duration::from_secs(2)).await;
+    }
+}
+
 fn parse_blank_chat_stall_sec_from(raw: Option<&str>) -> Option<Duration> {
     let secs = match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(0) => return None,
         Some(v) => v.clamp(15, 600),
-        None => 60,
+        None => 120,
     };
     Some(Duration::from_secs(secs))
 }
@@ -2513,6 +2543,22 @@ async fn watchdog_loop(
                         && env.mcp_heartbeat.acceptance_in_flight == 0
                 });
                 if still_zero_mcp {
+                    if let Ok(Ok(fresh)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        crate::gemini_dom::probe_page(&page.cdp, page.selectors),
+                    )
+                    .await
+                    {
+                        page.observe_chat_url(&fresh.url, session, last_saved_url);
+                        if is_specific_gemini_chat_url(&fresh.url)
+                            || fresh.reply_count > 0
+                            || !fresh.generating
+                            || fresh.connecting_to_app.is_some()
+                        {
+                            blank_chat_stall.reset();
+                            continue;
+                        }
+                    }
                     let secs = blank_chat_stall.threshold_secs();
                     eprintln!(
                         "[GemLatch] Gemini Web stayed on blank new-chat page ({}) with generating=true, 0 replies, 0 MCP calls for {}s; stopping wedged turn and failing fast for retry...",
@@ -3844,12 +3890,12 @@ mod tests {
 
     #[test]
     fn blank_chat_stall_sec_parser_handles_disable_clamp_and_default() {
-        assert_eq!(parse_blank_chat_stall_sec_from(None), Some(Duration::from_secs(60)));
+        assert_eq!(parse_blank_chat_stall_sec_from(None), Some(Duration::from_secs(120)));
         assert_eq!(parse_blank_chat_stall_sec_from(Some("0")), None);
         assert_eq!(parse_blank_chat_stall_sec_from(Some("5")), Some(Duration::from_secs(15)));
         assert_eq!(parse_blank_chat_stall_sec_from(Some("90")), Some(Duration::from_secs(90)));
         assert_eq!(parse_blank_chat_stall_sec_from(Some("2000")), Some(Duration::from_secs(600)));
-        assert_eq!(parse_blank_chat_stall_sec_from(Some("bad")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_blank_chat_stall_sec_from(Some("bad")), Some(Duration::from_secs(120)));
     }
 
     #[test]
