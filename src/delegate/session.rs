@@ -302,6 +302,33 @@ pub fn is_fresh_gemini_app_url(url: &str) -> bool {
     }
 }
 
+pub fn gemini_url_account_index(url: &str) -> Option<u32> {
+    if !is_gemini_host_url(url) {
+        return None;
+    }
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let path_and_query = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[idx..],
+        None => "",
+    };
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        ["u", user_idx, ..] => user_idx.parse::<u32>().ok(),
+        _ => Some(0),
+    }
+}
+
+pub fn gemini_app_url_for_account(account: Option<u32>) -> String {
+    match account {
+        None | Some(0) => GEMINI_APP_URL.to_owned(),
+        Some(idx) => format!("https://gemini.google.com/u/{idx}/app?hl=en"),
+    }
+}
+
 pub(super) fn maybe_update_session_chat_url(
     persist_session: bool,
     workspace_root: Option<&Path>,
@@ -462,7 +489,10 @@ pub(super) async fn select_or_open_leased_tab(
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.
     // Evict unhealthy/frozen `/app` landing tabs only after acquiring a lease (Swarm-safe).
-    for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {
+    for candidate in pages
+        .iter()
+        .filter(|t| is_fresh_gemini_app_url(&t.url) && gemini_url_account_index(&t.url) == Some(0))
+    {
         let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
             continue;
         };

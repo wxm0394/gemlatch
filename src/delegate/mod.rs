@@ -1,4 +1,5 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
+mod ask;
 pub mod attach;
 mod batch;
 mod cache;
@@ -29,7 +30,11 @@ pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, ru
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};
-pub use session::{gemini_tab_urls_match, is_specific_gemini_chat_url};
+pub use ask::{AskOptions, parse_account_index, parse_ask_timeout_sec, run_ask};
+pub use session::{
+    gemini_app_url_for_account, gemini_tab_urls_match, gemini_url_account_index,
+    is_specific_gemini_chat_url,
+};
 pub use worker::{run_delegate_worker, run_wait};
 
 use std::fs;

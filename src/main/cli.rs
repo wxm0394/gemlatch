@@ -91,6 +91,8 @@ pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRo
 
 #[derive(Subcommand)]
 pub(super) enum Commands {
+    /// Send a lightweight stateless prompt directly to Gemini Web via CDP (no MCP gateway, supports secondary /u/<N>/ accounts).
+    Ask(Box<AskArgs>),
     /// Delegate a task to Gemini Web via local Chrome CDP and block until completion.
     Delegate(Box<DelegateArgs>),
     /// Wait for a delegated task and print its compact report.
@@ -217,6 +219,46 @@ pub(super) enum WorkspaceAction {
 pub(super) enum CliFormat {
     Json,
     Markdown,
+}
+
+#[derive(Args)]
+pub(super) struct AskArgs {
+    /// Path to a markdown/text prompt file.
+    #[arg(long, conflicts_with = "prompt")]
+    pub(super) task_file: Option<PathBuf>,
+    /// Inline prompt text.
+    #[arg(long, conflicts_with = "task_file")]
+    pub(super) prompt: Option<String>,
+    /// Repeatable local text file to embed into the prompt as context.
+    #[arg(long = "context-file")]
+    pub(super) context_files: Vec<PathBuf>,
+    /// Google account index for multi-account Chrome profiles (e.g. 1 -> /u/1/app?hl=en; fallback: GEMLATCH_ACCOUNT_INDEX).
+    #[arg(long)]
+    pub(super) account: Option<u32>,
+    /// Local Chrome/Brave CDP port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Optional existing Gemini chat tab URL to reuse instead of opening a fresh chat.
+    #[arg(long)]
+    pub(super) tab_url: Option<String>,
+    /// Optional preferred Gemini Web model label(s), repeatable or comma-separated (e.g. Helium).
+    #[arg(long = "web-model")]
+    pub(super) web_models: Vec<String>,
+    /// Max seconds to wait for Gemini reply (default 180 or GEMLATCH_ASK_TIMEOUT_SEC, clamped 5..=3600).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(5..=3600))]
+    pub(super) timeout_sec: Option<u64>,
+    /// Delete the Gemini Web chat after reading the reply (also honors GEMLATCH_DELETE_CHAT_AFTER).
+    #[arg(long)]
+    pub(super) delete_chat_after: bool,
+    /// Keep the newly opened Gemini tab open after finishing (default closes temporary tabs to save browser RAM).
+    #[arg(long)]
+    pub(super) keep_tab: bool,
+    /// Output format on stdout (default markdown prints raw reply text).
+    #[arg(long, value_enum, default_value_t = CliFormat::Markdown)]
+    pub(super) format: CliFormat,
+    /// Optional TOML file overriding built-in Gemini Web DOM selectors.
+    #[arg(long)]
+    pub(super) selectors: Option<PathBuf>,
 }
 
 #[derive(Args)]

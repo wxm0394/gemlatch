@@ -5,10 +5,11 @@ use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 use gemlatch::delegate::{
-    BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
-    DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
-    run_doctor, run_cleanup_chats, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    AskOptions, BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
+    DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_account_index,
+    parse_ask_timeout_sec, parse_web_model_candidates, run_ask, run_batch_cancel,
+    run_batch_status, run_cleanup_chats, run_delegate, run_delegate_batch, run_delegate_worker,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
     run_workspace_get, run_workspace_set, run_workspace_writes,
 };
 use gemlatch::guard::ExecutionGuard;
@@ -220,6 +221,51 @@ async fn main() {
         }
         Some(Commands::DelegateWorker { task_id }) => {
             std::process::exit(Box::pin(run_delegate_worker(&task_id)).await)
+        }
+        Some(Commands::Ask(args)) => {
+            let args = *args;
+            let format = match args.format {
+                CliFormat::Json => OutputFormat::Json,
+                CliFormat::Markdown => OutputFormat::Markdown,
+            };
+            let prompt = match resolve_prompt(args.task_file, args.prompt) {
+                Ok(p) => p,
+                Err(error) => {
+                    let err = DelegateError::new(DelegateErrorKind::LocalError, error.to_string());
+                    eprintln!("gemlatch ask: {}", err.message);
+                    if format == OutputFormat::Json {
+                        println!("{}", emit_error_json(&err));
+                    }
+                    std::process::exit(1);
+                }
+            };
+            let account = parse_account_index(
+                args.account,
+                std::env::var("GEMLATCH_ACCOUNT_INDEX").ok().as_deref(),
+            );
+            let timeout_sec = parse_ask_timeout_sec(
+                args.timeout_sec,
+                std::env::var("GEMLATCH_ASK_TIMEOUT_SEC").ok().as_deref(),
+            );
+            let web_model_candidates = parse_web_model_candidates(&args.web_models);
+            let code = Box::pin(run_ask(AskOptions {
+                prompt,
+                context_files: args.context_files,
+                account,
+                cdp_port: args.cdp_port,
+                tab_url: args.tab_url,
+                web_model_candidates,
+                timeout_sec,
+                delete_chat_after: gemlatch::delegate::parse_delete_chat_after(
+                    args.delete_chat_after,
+                    std::env::var("GEMLATCH_DELETE_CHAT_AFTER").ok().as_deref(),
+                ),
+                keep_tab: args.keep_tab,
+                format,
+                selectors_path: args.selectors,
+            }))
+            .await;
+            std::process::exit(code);
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
