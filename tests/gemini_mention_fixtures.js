@@ -294,4 +294,97 @@ assert.equal(
     'plain typed @MY inside ql-editor.inline-chips-enabled MUST NOT false-positive as a selected chip',
 );
 
+// 5. Live 2026-12-23 custom MCP item in Connectors (empty icon src, no Connect status, spaces in name).
+const customMcpBody = new Element('body', {}, '', [
+    new Element('div', { class: 'cdk-overlay-container' }, '', [
+        new Element('div', { class: 'cdk-overlay-pane at-mentions-menu-redesign-panel' }, '', [
+            new Element('infinite-scroller', { role: 'menu', class: 'at-mentions-v2-panel' }, '', [
+                new Element('div', { role: 'group', class: 'at-mentions-v2-group' }, '', [
+                    new Element('div', { class: 'at-mentions-v2-group-header' }, '', [
+                        new Element('span', { class: 'at-mentions-v2-group-title' }, 'Connectors'),
+                    ]),
+                    new Element('div', { role: 'none', class: 'at-mentions-v2-group-items' }, '', [
+                        new Element('button', {
+                            role: 'menuitem',
+                            class: 'at-mentions-v2-item at-mentions-v2-item--active',
+                            'data-item-key': '1:custom_mcp__example::Local Dev Mcp',
+                            'aria-label': 'Local Dev Mcp',
+                        }, '', [
+                            new Element('img', { class: 'at-mentions-v2-item-icon', src: '' }),
+                            new Element('div', { class: 'at-mentions-v2-item-content' }, '', [
+                                new Element('span', { class: 'at-mentions-v2-item-title' }, 'Local Dev Mcp'),
+                            ]),
+                        ], { left: 790, top: 548, width: 628, height: 36 }),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ]),
+]);
+const customMcpHelpers = makeHarness(customMcpBody);
+const customMatch = customMcpHelpers.findMentionOption(fixture.mentionOptionSelectors, 'local dev mcp', false);
+assert.equal(customMatch.found, true);
+assert.equal(customMatch.label, 'Local Dev Mcp');
+
+// 6. Live 2026-12-23 cold-start auto-chip without any Connectors overlay menu open.
+const autoChipBody = new Element('body', {}, '', [
+    new Element('input-area-v2', {}, '', [
+        new Element('rich-textarea', {}, '', [
+            new Element('div', { class: 'ql-editor inline-chips-enabled', contenteditable: 'true' }, '', [
+                new Element('p', {}, '', [
+                    new Element('span', { class: 'inline-chip', 'data-chip-raw-text': '@Local Dev Mcp' }, '', [
+                        new Element('span', {}, '\uFEFF'),
+                        new Element('span', { contenteditable: 'false' }, '', [
+                            new Element('span', {
+                                class: 'inline-chip-pill',
+                                dir: 'auto',
+                                'data-at-mention-chip': 'true',
+                                'data-mention-tool-name': 'custom_mcp__example',
+                                'data-doc-chip-title': 'Local Dev Mcp',
+                            }, '', [
+                                new Element('span', { class: 'inline-chip-leading inline-chip-leading--empty', 'aria-hidden': 'true' }, ''),
+                                new Element('span', { class: 'inline-chip-label' }, 'Local Dev Mcp'),
+                            ]),
+                        ]),
+                        new Element('span', {}, '\uFEFF'),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ]),
+]);
+const autoChipHelpers = makeHarness(autoChipBody);
+const noMenu = autoChipHelpers.findMentionOption(fixture.mentionOptionSelectors, 'Local Dev Mcp', false);
+assert.equal(noMenu.found, false);
+assert.equal(noMenu.menuVisible, false);
+assert.equal(
+    autoChipHelpers.isMentionChipSelected(fixture.inputSelectors, fixture.mentionChipSelectors, 'Local Dev Mcp'),
+    true,
+);
+
+// Lexical renders typed text as a span and a selected mention as a strong node (#68).
+function lexicalSelected(tag, text, { outside = false, hidden = false, lexical = true } = {}) {
+    const token = new Element(tag, { 'data-lexical-text': 'true', ...(hidden ? { hidden } : {}) }, text);
+    const paragraph = new Element('p', {}, '', [
+        ...(outside ? [] : [token]),
+        new Element('span', { 'data-lexical-text': 'true' }, ' '),
+    ]);
+    const input = new Element('div', {
+        role: 'textbox', contenteditable: 'true', 'data-lexical-editor': String(lexical),
+    }, '', [paragraph]);
+    const form = new Element('form', {}, '', [input, ...(outside ? [token] : [])]);
+    return makeHarness(form).isMentionChipSelected(
+        fixture.inputSelectors, fixture.mentionChipSelectors, 'Gemlatch',
+    );
+}
+
+assert.equal(lexicalSelected('span', '@Gemlatch'), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch'), true);
+assert.equal(lexicalSelected('strong', '@gemlatch'), true);
+assert.equal(lexicalSelected('strong', 'Gemlatch'), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch Extra'), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch', { outside: true }), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch', { hidden: true }), false);
+assert.equal(lexicalSelected('strong', '@Gemlatch', { lexical: false }), false);
+
 console.log('Gemini mention v2 fixtures passed');

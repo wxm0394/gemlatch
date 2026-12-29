@@ -154,6 +154,8 @@ enum MockMode {
     TimeoutGenerating,
     LostSendConfirmation,
     MissingMentionChip,
+    AutoChippedMention,
+    MenuNotFoundWithoutChip,
     DelayedSendConfirmation,
     FallbackReply(String),
     NonceReply {
@@ -369,6 +371,7 @@ async fn spawn_mock_chrome(
                                 if matches!(
                                     mode,
                                     MockMode::NormalMcp
+                                        | MockMode::AutoChippedMention
                                         | MockMode::DelayedSendConfirmation
                                         | MockMode::NormalTaskHydrogen
                                         | MockMode::FallbackModelPro
@@ -406,6 +409,8 @@ async fn spawn_mock_chrome(
                                     mode,
                                     MockMode::LostSendConfirmation
                                         | MockMode::MissingMentionChip
+                                        | MockMode::AutoChippedMention
+                                        | MockMode::MenuNotFoundWithoutChip
                                         | MockMode::DelayedSendConfirmation
                                 ) {
                                     recorded.lock().unwrap().push("mock send click".into());
@@ -602,8 +607,17 @@ async fn spawn_mock_chrome(
                                 || expr.contains("model-response")
                             {
                                 json!(reply.unwrap_or_default())
-                            } else if matches!(mode, MockMode::MissingMentionChip)
-                                && expr.contains("const chips=")
+                            } else if matches!(
+                                mode,
+                                MockMode::AutoChippedMention | MockMode::MenuNotFoundWithoutChip
+                            ) && expr.contains("return findMentionOption(")
+                            {
+                                // Simulate Gemini Web never opening the Connectors popup.
+                                json!({ "found": false, "menuVisible": false, "candidates": [] })
+                            } else if matches!(
+                                mode,
+                                MockMode::MissingMentionChip | MockMode::MenuNotFoundWithoutChip
+                            ) && expr.contains("const chips=")
                             {
                                 json!(false)
                             } else if matches!(mode, MockMode::DelayedSendConfirmation)
@@ -1310,9 +1324,15 @@ async fn unconfirmed_mention_stops_before_prompt_and_slow_ack_sends_once() {
     let gateway = GatewayGuard::spawn(true).await;
     for mode in [
         MockMode::MissingMentionChip,
+        MockMode::MenuNotFoundWithoutChip,
+        MockMode::AutoChippedMention,
         MockMode::DelayedSendConfirmation,
     ] {
-        let missing = matches!(mode, MockMode::MissingMentionChip);
+        let missing = matches!(
+            mode,
+            MockMode::MissingMentionChip | MockMode::MenuNotFoundWithoutChip
+        );
+        let menu_missing = matches!(mode, MockMode::MenuNotFoundWithoutChip);
         let (cdp, log) = spawn_mock_chrome(gateway.port, gateway.key.clone(), mode).await;
         let output = run_cli(vec![
             "delegate".into(),
@@ -1329,12 +1349,12 @@ async fn unconfirmed_mention_stops_before_prompt_and_slow_ack_sends_once() {
             "12".into(),
         ])
         .await;
-        assert_eq!(
-            output.status.success(),
-            !missing,
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.success(), !missing, "{stdout}");
+        if menu_missing {
+            assert!(stdout.contains("stage=menu_not_found"), "{stdout}");
+            assert!(stdout.contains("--continue --tab-url"), "{stdout}");
+        }
         assert!(gateway.active_task_id().await.is_none());
         let requests = log.lock().unwrap();
         for action in ["mock send click", "get_pending_task"] {
@@ -3378,4 +3398,352 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
         !evs_fail.iter().any(|e| e.starts_with("insertText:")),
         "must never send prompt when attachment preview fails: {evs_fail:?}"
     );
+}
+
+#[tokio::test]
+async fn delegate_recovers_neon_connecting_to_gemlatch_stall_and_diagnoses_permanent_stall() {
+    async fn spawn_neon_connecting_chrome(
+        gw_port: u16,
+        gw_key: String,
+        recover_on_resume: bool,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let http_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n]);
+                let tab = json!({
+                    "id": "TAB_NEON_55",
+                    "type": "page",
+                    "title": "Gemini",
+                    "url": "https://gemini.google.com/app/neon_issue_55",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_NEON_55")
+                });
+                let body = if req_line.contains("/json/new") {
+                    tab.to_string()
+                } else {
+                    json!([tab]).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let events_srv = events.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = ws_listener.accept().await else {
+                    break;
+                };
+                let events_conn = events_srv.clone();
+                let gw_key = gw_key.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut draft = String::new();
+                    let mut user_messages: usize = 0;
+                    let mut generating = false;
+                    let mut stopped_once = false;
+                    let resumed_completed = Arc::new(Mutex::new(false));
+                    let mut active_tid: Option<String> = None;
+
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else { continue };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "Input.insertText" => {
+                                let s = req["params"]["text"].as_str().unwrap_or("");
+                                draft.push_str(s);
+                                events_conn.lock().unwrap().push(format!("insert:{s}"));
+                                if let Some((_, rest)) = draft.split_once("task_id=\"")
+                                    && let Some((tid, _)) = rest.split_once('"')
+                                {
+                                    active_tid = Some(tid.to_owned());
+                                }
+                                json!({})
+                            }
+                            "Runtime.evaluate" => {
+                                let expr = req["params"]["expression"].as_str().unwrap_or("");
+                                if expr.contains("stopEl.click()") {
+                                    events_conn.lock().unwrap().push("stop_click".into());
+                                    generating = false;
+                                    stopped_once = true;
+                                    json!({ "result": { "value": true } })
+                                } else if expr.contains("btn.click()") {
+                                    let sent_text = std::mem::take(&mut draft);
+                                    user_messages += 1;
+                                    generating = true;
+                                    events_conn
+                                        .lock()
+                                        .unwrap()
+                                        .push(format!("send_{user_messages}:{sent_text}"));
+                                    if let Some(tid) = active_tid.clone() {
+                                        let key = gw_key.clone();
+                                        let done_flag = resumed_completed.clone();
+                                        if user_messages == 1 {
+                                            // Issue #55 Repro 2: Neon calls get_pending_task (200 OK),
+                                            // then wedges indefinitely on "Connecting to Gemlatch".
+                                            tokio::spawn(async move {
+                                                let claim = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": 1,
+                                                    "method": "tools/call",
+                                                    "params": {
+                                                        "name": "get_pending_task",
+                                                        "arguments": { "task_id": tid }
+                                                    }
+                                                })
+                                                .to_string();
+                                                mcp_post(gw_port, &key, &claim).await;
+                                            });
+                                        } else if user_messages == 2 && recover_on_resume {
+                                            // patricklai3 Comment #1: after Stop + Resume follow-up in
+                                            // the same chat, Neon immediately calls workspace tools & finishes.
+                                            tokio::spawn(async move {
+                                                let snap = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": 2,
+                                                    "method": "tools/call",
+                                                    "params": {
+                                                        "name": "workspace_snapshot",
+                                                        "arguments": { "task_id": tid }
+                                                    }
+                                                })
+                                                .to_string();
+                                                mcp_post(gw_port, &key, &snap).await;
+                                                let done = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": 3,
+                                                    "method": "tools/call",
+                                                    "params": {
+                                                        "name": "report_task_done",
+                                                        "arguments": {
+                                                            "task_id": tid,
+                                                            "status": "completed",
+                                                            "summary": "Recovered Neon after Connecting to Gemlatch wedge.",
+                                                            "changed_files": [],
+                                                            "verification": "cargo test ok"
+                                                        }
+                                                    }
+                                                })
+                                                .to_string();
+                                                mcp_post(gw_port, &key, &done).await;
+                                                *done_flag.lock().unwrap() = true;
+                                            });
+                                        }
+                                    }
+                                    json!({ "result": { "value": true } })
+                                } else if expr.contains("loginRedirect") {
+                                    let completed_now = *resumed_completed.lock().unwrap();
+                                    if completed_now {
+                                        generating = false;
+                                    }
+                                    let reply_text = if completed_now {
+                                        "Completed after resume."
+                                    } else if stopped_once && user_messages == 1 {
+                                        "You stopped this response"
+                                    } else {
+                                        ""
+                                    };
+                                    let reply_count = if completed_now {
+                                        2
+                                    } else if stopped_once {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    let still_wedged =
+                                        generating && (!stopped_once || !recover_on_resume);
+                                    let mut probe = json!({
+                                        "url": "https://gemini.google.com/app/neon_issue_55",
+                                        "ready_state": "complete",
+                                        "logged_in": true,
+                                        "login_redirect": false,
+                                        "captcha_or_rate_limit": false,
+                                        "input_ready": true,
+                                        "input_empty": draft.trim().is_empty(),
+                                        "user_message_count": user_messages,
+                                        "send_enabled": !generating,
+                                        "generating": generating,
+                                        "connecting_to_app": if still_wedged { json!("Gemlatch") } else { Value::Null },
+                                        "approval_card_visible": false,
+                                        "reply_count": reply_count,
+                                        "last_user_task_id": active_tid,
+                                        "last_reply_len": reply_text.len(),
+                                        "last_reply_fingerprint": reply_text.len() as u32,
+                                        "last_reply_preview": reply_text,
+                                        "ui_mode": "task",
+                                        "web_model": "Neon"
+                                    });
+                                    if expr.contains("last_reply: lastText") {
+                                        probe["last_reply"] = json!(reply_text);
+                                    }
+                                    json!({ "result": { "value": probe } })
+                                } else if expr.contains("const out = [];")
+                                    && expr.contains("seen.add(label)")
+                                {
+                                    json!({ "result": { "value": ["Neon", "Helium"] } })
+                                } else {
+                                    json!({ "result": { "value": true } })
+                                }
+                            }
+                            _ => json!({}),
+                        };
+                        let resp = json!({ "id": id, "result": result }).to_string();
+                        let _ = ws.send(Message::Text(resp.into())).await;
+                    }
+                });
+            }
+        });
+        (http_port, events)
+    }
+
+    let gw = GatewayGuard::spawn(true).await;
+
+    // 1. Stalled Turn 1 ("Connecting to Gemlatch") auto-recovers via Stop + in-place Resume.
+    let (cdp_recover, events_recover) =
+        spawn_neon_connecting_chrome(gw.port, gw.key.clone(), true).await;
+    let gw_port = gw.port;
+    let out_ok = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate",
+                "--prompt",
+                "Fix Neon Connecting to Gemlatch wedge",
+                "--port",
+                &gw_port.to_string(),
+                "--cdp-port",
+                &cdp_recover.to_string(),
+                "--tab-url",
+                "https://gemini.google.com/app/neon_issue_55",
+                "--ui-mode",
+                "task",
+                "--web-model",
+                "Neon",
+                "--timeout-sec",
+                "20",
+                "--format",
+                "json",
+            ])
+            .env("GEMLATCH_NO_NOTIFY", "1")
+            .env("GEMLATCH_CONNECTING_STALL_SEC", "2")
+            .env_remove("GEMLATCH_MENTION")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let rep_ok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(rep_ok["status"], "completed");
+    assert_eq!(rep_ok["web_model"], "Neon");
+    assert_eq!(
+        rep_ok["summary"],
+        "Recovered Neon after Connecting to Gemlatch wedge."
+    );
+    assert!(gw.active_task_id().await.is_none());
+    {
+        let evs = events_recover.lock().unwrap();
+        let send1 = evs.iter().position(|e| e.starts_with("send_1:")).unwrap();
+        let stop = evs.iter().position(|e| e == "stop_click").unwrap();
+        let send2 = evs.iter().position(|e| e.starts_with("send_2:")).unwrap();
+        assert!(send1 < stop && stop < send2, "events={evs:?}");
+        assert!(
+            evs[send2].contains("Resume task_id=\""),
+            "expected resume prompt in second turn: {}",
+            evs[send2]
+        );
+        assert_eq!(
+            evs.iter().filter(|e| *e == "stop_click").count(),
+            1,
+            "at most one connecting-stall stop recovery must run: {evs:?}"
+        );
+    }
+
+    // 2. Permanent "Connecting to Gemlatch" stall produces error_code="connecting_stalled" and actionable blocker.
+    let (cdp_timeout, _events_timeout) =
+        spawn_neon_connecting_chrome(gw.port, gw.key.clone(), false).await;
+    let out_timeout = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate",
+                "--prompt",
+                "Permanent Neon Connecting stall",
+                "--port",
+                &gw_port.to_string(),
+                "--cdp-port",
+                &cdp_timeout.to_string(),
+                "--tab-url",
+                "https://gemini.google.com/app/neon_issue_55",
+                "--ui-mode",
+                "task",
+                "--web-model",
+                "Neon",
+                "--timeout-sec",
+                "6",
+                "--format",
+                "json",
+            ])
+            .env("GEMLATCH_NO_NOTIFY", "1")
+            .env("GEMLATCH_CONNECTING_STALL_SEC", "2")
+            .env_remove("GEMLATCH_MENTION")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out_timeout.status.code(),
+        Some(5),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_timeout.stdout),
+        String::from_utf8_lossy(&out_timeout.stderr)
+    );
+    let rep_timeout: Value = serde_json::from_slice(&out_timeout.stdout).unwrap();
+    assert_eq!(rep_timeout["status"], "timed_out");
+    let action_req = rep_timeout["action_required"].as_str().unwrap();
+    assert!(
+        action_req.contains("Connecting to Gemlatch"),
+        "{rep_timeout}"
+    );
+    assert!(action_req.contains("Helium"), "{rep_timeout}");
+    let timed_out_tid = rep_timeout["task_id"].as_str().unwrap();
+    let snap: Value = get_json(
+        gw.port,
+        &format!("/local/tasks/{timed_out_tid}"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snap["task"]["error_code"], "connecting_stalled", "{snap}");
+    assert_eq!(snap["task"]["actual_model"], "Neon", "{snap}");
+    assert!(
+        snap["task"]["report"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Connecting to Gemlatch"),
+        "{snap}"
+    );
+    assert!(gw.active_task_id().await.is_none());
 }

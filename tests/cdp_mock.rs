@@ -438,3 +438,102 @@ async fn cdp_pending_budget_releases_after_cancellation() {
     assert!(matches!(error, CdpError::Timeout { .. }));
     server.abort();
 }
+
+#[tokio::test]
+async fn standalone_gemlatch_dom_exceptions_append_to_unified_error_log() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let error_log = dir.path().join("orch.errors.jsonl");
+    let bad_selectors = dir.path().join("broken-selectors.toml");
+    std::fs::write(&bad_selectors, "input = [unterminated").unwrap();
+
+    // 1. Invalid selectors TOML via real CLI (`probe-cdp`).
+    let out1 = std::process::Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+        .args(["task", "probe-cdp", "--selectors"])
+        .arg(&bad_selectors)
+        .env("ORCH_ERROR_LOG_PATH", &error_log)
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(1));
+
+    // 2. Real CDP WebSocket DOM exception during page probe (`probe-cdp`).
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let ws_srv = tokio::spawn(async move {
+        let Ok((stream, _)) = ws_listener.accept().await else {
+            return;
+        };
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(text) = msg else { continue };
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let resp = json!({
+                "id": id,
+                "result": {
+                    "result": { "type": "object", "subtype": "error", "description": "TypeError: broken DOM at C:\\Users\\dom_secret_owner\\ext.js" },
+                    "exceptionDetails": { "text": "Uncaught DOM exception at C:\\Users\\dom_secret_owner\\ext.js" }
+                }
+            });
+            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        }
+    });
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = http_listener.local_addr().unwrap().port();
+    let http_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = http_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = serde_json::to_string(&json!([{
+                "id": "tab-1",
+                "type": "page",
+                "title": "Gemini",
+                "url": "https://gemini.google.com/app",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/tab-1")
+            }]))
+            .unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let cdp_port_str = cdp_port.to_string();
+    let error_log_clone = error_log.clone();
+    let out2 = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args(["task", "probe-cdp", "--cdp-port", &cdp_port_str])
+            .env("ORCH_ERROR_LOG_PATH", &error_log_clone)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out2.status.code(), Some(1));
+
+    http_srv.abort();
+    ws_srv.abort();
+
+    let raw = std::fs::read_to_string(&error_log).unwrap();
+    assert!(!raw.contains("dom_secret_owner"));
+    let entries: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["source"], "gemlatch");
+    assert_eq!(entries[0]["code"], "selectors_error");
+    assert_eq!(entries[1]["source"], "gemlatch");
+    assert_eq!(entries[1]["code"], "cdp_error");
+    assert!(
+        entries[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("<LOCAL_PATH>")
+    );
+}

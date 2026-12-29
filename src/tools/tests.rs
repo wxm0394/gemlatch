@@ -1166,4 +1166,158 @@ mod mcp_tests {
         );
         assert!(!external_new.exists());
     }
+
+    #[tokio::test]
+    async fn worker_tool_schemas_are_normalized_and_omit_duplicate_wire_structured_content() {
+        fn assert_flat_gemini_schema(node: &serde_json::Value, path: &str) {
+            let Some(obj) = node.as_object() else {
+                assert!(
+                    !node.is_boolean() || path.ends_with(".additionalProperties"),
+                    "unexpected boolean schema at {path}: {node}"
+                );
+                return;
+            };
+            for forbidden in [
+                "$schema",
+                "$defs",
+                "definitions",
+                "$ref",
+                "anyOf",
+                "oneOf",
+                "title",
+            ] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "schema at {path} still contains forbidden key {forbidden}: {node}"
+                );
+            }
+            if let Some(ty) = obj.get("type") {
+                assert!(
+                    ty.is_string(),
+                    "schema at {path} must use scalar type, got {ty}"
+                );
+            }
+            if let Some(fmt) = obj.get("format").and_then(serde_json::Value::as_str) {
+                assert!(
+                    !fmt.starts_with("uint") && !matches!(fmt, "int" | "int8" | "int16"),
+                    "schema at {path} still exposes Rust integer format {fmt}"
+                );
+            }
+            if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+                for (name, child) in props {
+                    assert_flat_gemini_schema(child, &format!("{path}.properties.{name}"));
+                }
+            }
+            if let Some(items) = obj.get("items") {
+                assert_flat_gemini_schema(items, &format!("{path}.items"));
+            }
+            if let Some(add) = obj.get("additionalProperties")
+                && add.is_object()
+            {
+                assert_flat_gemini_schema(add, &format!("{path}.additionalProperties"));
+            }
+        }
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let server = McpServer::new(core, ExecutionGuard::new());
+
+        let worker_tools = server.tools_for_origin(false);
+        assert!(!worker_tools.is_empty());
+        for tool in &worker_tools {
+            assert!(
+                tool.output_schema.is_none(),
+                "Worker tool {} must omit outputSchema on Gemini Web wire",
+                tool.name
+            );
+            let schema_val = serde_json::Value::Object((*tool.input_schema).clone());
+            assert_flat_gemini_schema(&schema_val, tool.name.as_ref());
+        }
+
+        // Local host still retains outputSchema for orchestration/code_context.
+        let host_tools = server.tools_for_origin(true);
+        let cc = host_tools
+            .iter()
+            .find(|t| t.name == "code_context")
+            .expect("code_context present");
+        assert!(cc.output_schema.is_some());
+        let host_schema = serde_json::Value::Object((*cc.input_schema).clone());
+        assert_flat_gemini_schema(&host_schema, "code_context");
+
+        // Inlined $defs preserve nested object properties and field-level descriptions.
+        let all_defs = crate::tools::tool_definitions_with_options(crate::tools::ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            allow_read_image: true,
+            readonly_hints_all: false,
+        });
+        for tool in &all_defs {
+            let schema_val = serde_json::Value::Object((*tool.input_schema).clone());
+            assert_flat_gemini_schema(&schema_val, tool.name.as_ref());
+        }
+        let shell_tool = all_defs.iter().find(|t| t.name == "shell_exec").unwrap();
+        let shell_prop = &shell_tool.input_schema["properties"]["shell"];
+        assert_eq!(shell_prop["type"], "string", "{shell_prop}");
+        assert!(shell_prop["enum"].is_array(), "{shell_prop}");
+        assert!(
+            shell_prop["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("default")),
+            "field-level doc comment must survive $ref inlining: {shell_prop}"
+        );
+
+        // Runtime serde backward compatibility: explicit null for optional fields still deserializes,
+        // and Worker wire responses omit duplicate structuredContent while LocalHost retains it.
+        let submitted = bus
+            .submit_task(
+                serde_json::from_value::<SubmitTaskRequest>(serde_json::json!({
+                    "prompt": "Verify worker wire payload slimming"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let mut claim_args = serde_json::Map::new();
+        claim_args.insert("task_id".into(), serde_json::Value::Null);
+        let worker_claim = server
+            .guarded_call_with_origin(
+                CallToolRequestParams::new("get_pending_task").with_arguments(claim_args),
+                CancellationToken::new(),
+                false,
+            )
+            .await
+            .unwrap();
+        let worker_wire = serde_json::to_value(ServerResult::from(worker_claim)).unwrap();
+        assert_ne!(worker_wire["isError"], true, "{worker_wire}");
+        assert!(
+            worker_wire.get("structuredContent").is_none(),
+            "Worker get_pending_task must omit duplicate structuredContent: {worker_wire}"
+        );
+        let claimed_json: serde_json::Value =
+            serde_json::from_str(worker_wire["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(claimed_json["task_id"], submitted.task_id);
+
+        let mut host_claim_args = serde_json::Map::new();
+        host_claim_args.insert(
+            "task_id".into(),
+            serde_json::Value::String(submitted.task_id.clone()),
+        );
+        let host_claim = server
+            .guarded_call_with_origin(
+                CallToolRequestParams::new("get_pending_task").with_arguments(host_claim_args),
+                CancellationToken::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        let host_wire = serde_json::to_value(ServerResult::from(host_claim)).unwrap();
+        assert_eq!(host_wire["structuredContent"]["task_id"], submitted.task_id);
+    }
 }
