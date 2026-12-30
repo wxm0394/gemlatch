@@ -28,6 +28,10 @@ use super::{
 const PATCH_START_MARKER: &str = "<<<GEMLATCH_PATCH_JSON>>>";
 const PATCH_END_MARKER: &str = "<<<END_GEMLATCH_PATCH_JSON>>>";
 const DEFAULT_ACCEPTANCE_CMD_TIMEOUT_SEC: u64 = 180;
+const MAX_AUTO_CONTEXT_FILES: usize = 12;
+const MAX_AUTO_FILE_BYTES: usize = 32 * 1024;
+const MAX_FALLBACK_CONTEXT_BYTES: usize = 192 * 1024;
+const MAX_FALLBACK_TREE_ENTRIES: usize = 60;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CdpPatchEdit {
@@ -165,6 +169,364 @@ fn strip_line_range_suffix(raw: &str) -> &str {
         &raw[..idx]
     } else {
         raw
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepackedContextSummary {
+    pub prompt: String,
+    pub packed_files: usize,
+    pub packed_bytes: usize,
+    pub included_tree: bool,
+}
+
+fn parse_context_hint(raw: &str) -> (&str, Option<(usize, usize)>) {
+    let without_symbol = raw.trim().split('#').next().unwrap_or(raw).trim();
+    let Some(idx) = without_symbol.rfind(':') else {
+        return (without_symbol, None);
+    };
+    if idx <= 1 {
+        return (without_symbol, None);
+    }
+    let suffix = &without_symbol[idx + 1..];
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return (without_symbol, None);
+    }
+    let path = &without_symbol[..idx];
+    if let Some((a, b)) = suffix.split_once('-') {
+        if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+            && start >= 1
+            && end >= start
+        {
+            return (path, Some((start, end)));
+        }
+        return (path, None);
+    }
+    if let Ok(line) = suffix.parse::<usize>()
+        && line >= 1
+    {
+        let start = line.saturating_sub(40).max(1);
+        let end = line.saturating_add(40);
+        return (path, Some((start, end)));
+    }
+    (path, None)
+}
+
+fn clean_candidate_token(tok: &str) -> &str {
+    tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '，' | '。' | '；' | '（' | '）' | '【' | '】'
+        )
+    })
+    .trim_end_matches('.')
+}
+
+fn looks_like_workspace_path(token: &str) -> bool {
+    if token.is_empty()
+        || token.contains("://")
+        || token.starts_with("http:")
+        || token.starts_with("https:")
+        || token.len() > 240
+    {
+        return false;
+    }
+    let (path, _) = parse_context_hint(token);
+    if path.is_empty() || path.starts_with('-') {
+        return false;
+    }
+    if path.contains('/') {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".c", ".h", ".cpp", ".hpp", ".md",
+        ".txt", ".ini", ".toml", ".yaml", ".yml", ".json", ".sh", ".cfg", ".xml", ".sql",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn extract_candidate_hints(texts: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for text in texts {
+        for raw_tok in text.split_whitespace() {
+            let cleaned = clean_candidate_token(raw_tok);
+            if looks_like_workspace_path(cleaned) && !out.iter().any(|x| x == cleaned) {
+                out.push(cleaned.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_safe_workspace_file(workspace: &Path, candidate: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(candidate);
+    let joined = if p.is_absolute() {
+        p
+    } else {
+        workspace.join(&p)
+    };
+    if !joined.is_file() || is_sensitive_filename(&joined) {
+        return None;
+    }
+    let canon_ws = fs::canonicalize(workspace).ok()?;
+    let canon_file = fs::canonicalize(&joined).ok()?;
+    if !canon_file.starts_with(&canon_ws) {
+        return None;
+    }
+    if is_sensitive_filename(&canon_file) {
+        return None;
+    }
+    Some(canon_file)
+}
+
+/// Collect explicit `--context-file` paths plus safely auto-discovered UTF-8 files
+/// referenced in the task prompt/constraints/acceptance criteria (used by pure-CDP fallback).
+pub fn collect_fallback_context_files(
+    workspace: &Path,
+    explicit_hints: &[String],
+    prompt: &str,
+    constraints: &[String],
+    acceptance_criteria: &[String],
+) -> Vec<PathBuf> {
+    let mut out = resolve_context_paths(workspace, explicit_hints);
+    let mut total_bytes: usize = out
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len() as usize))
+        .sum();
+    let mut auto_added = 0usize;
+
+    let mut texts: Vec<&str> = vec![prompt];
+    for c in constraints {
+        texts.push(c.as_str());
+    }
+    for a in acceptance_criteria {
+        texts.push(a.as_str());
+    }
+
+    for hint in extract_candidate_hints(&texts) {
+        if auto_added >= MAX_AUTO_CONTEXT_FILES || total_bytes >= MAX_FALLBACK_CONTEXT_BYTES {
+            break;
+        }
+        let (path_str, _) = parse_context_hint(&hint);
+        let Some(full) = resolve_safe_workspace_file(workspace, path_str) else {
+            continue;
+        };
+        if out.iter().any(|existing| {
+            fs::canonicalize(existing).ok().as_deref() == Some(full.as_path())
+        }) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        let len = meta.len() as usize;
+        // For cdp_apply exact old_str patching, only auto-embed complete files within budget.
+        if len == 0 || len > MAX_AUTO_FILE_BYTES || total_bytes + len > MAX_FALLBACK_CONTEXT_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&full) else {
+            continue;
+        };
+        if std::str::from_utf8(&bytes).is_err() {
+            continue;
+        }
+        total_bytes += len;
+        auto_added += 1;
+        out.push(full);
+    }
+    out
+}
+
+fn slice_utf8_with_line_numbers(text: &str, range: Option<(usize, usize)>, max_bytes: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut truncated = false;
+    let lines: Vec<&str> = text.lines().collect();
+    let (start_idx, end_idx) = match range {
+        Some((s, e)) => (s.saturating_sub(1).min(lines.len()), e.min(lines.len())),
+        None => (0, lines.len()),
+    };
+    for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
+        let lineno = start_idx + idx + 1;
+        let formatted = format!("{lineno}: {line}\n");
+        if out.len() + formatted.len() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push_str(&formatted);
+    }
+    (out, truncated)
+}
+
+fn collect_shallow_workspace_tree(workspace: &Path) -> Option<String> {
+    let entries = fs::read_dir(workspace).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = entry.file_type().ok().is_some_and(|t| t.is_dir());
+        names.push(if is_dir { format!("{name}/") } else { name });
+    }
+    names.sort();
+    let total = names.len();
+    names.truncate(MAX_FALLBACK_TREE_ENTRIES);
+    if names.is_empty() {
+        return None;
+    }
+    let mut out = names.join("\n");
+    if total > MAX_FALLBACK_TREE_ENTRIES {
+        out.push_str(&format!("\n... ({} more entries)", total - MAX_FALLBACK_TREE_ENTRIES));
+    }
+    Some(out)
+}
+
+/// Build a self-contained pure-CDP read-only fallback prompt with locally pre-packed
+/// workspace context (explicit hints + auto-discovered referenced files + shallow tree
+/// when no files match). Keeps total size bounded under `TASK_INPUT_BYTES`.
+pub fn build_fallback_ask_prompt(
+    req: &CdpApplyRequest,
+    explicit_hints: &[String],
+) -> PrepackedContextSummary {
+    let mut out = String::from(
+        "You are operating in GemLatch pure-CDP read-only fallback mode (no MCP tool access). \
+         Do NOT attempt to call tools. Rely ONLY on the pre-packed local workspace context below. \
+         If a specific file or detail is missing from the pre-packed context, explicitly state what is missing instead of guessing.\n\n## Task\n",
+    );
+    out.push_str(req.prompt.trim());
+
+    if !req.constraints.is_empty() {
+        out.push_str("\n\n## Constraints\n");
+        for item in &req.constraints {
+            out.push_str("- ");
+            out.push_str(item.trim());
+            out.push('\n');
+        }
+    }
+    if !req.acceptance_criteria.is_empty() {
+        out.push_str("\n\n## Acceptance Criteria\n");
+        for item in &req.acceptance_criteria {
+            out.push_str("- ");
+            out.push_str(item.trim());
+            out.push('\n');
+        }
+    }
+
+    let mut texts: Vec<&str> = vec![req.prompt.as_str()];
+    for c in &req.constraints {
+        texts.push(c.as_str());
+    }
+    for a in &req.acceptance_criteria {
+        texts.push(a.as_str());
+    }
+
+    let mut ordered_hints: Vec<(String, bool)> = explicit_hints
+        .iter()
+        .map(|h| (h.trim().to_owned(), true))
+        .collect();
+    for auto in extract_candidate_hints(&texts) {
+        if !ordered_hints.iter().any(|(h, _)| h == &auto) {
+            ordered_hints.push((auto, false));
+        }
+    }
+
+    let mut seen: Vec<(PathBuf, Option<(usize, usize)>)> = Vec::new();
+    let mut packed_files = 0usize;
+    let mut packed_bytes = 0usize;
+    let mut context_section = String::new();
+    let canon_ws = fs::canonicalize(&req.workspace).ok();
+
+    for (hint, is_explicit) in ordered_hints {
+        if hint.is_empty() {
+            continue;
+        }
+        if !is_explicit && packed_files >= MAX_AUTO_CONTEXT_FILES {
+            break;
+        }
+        let remaining_budget = MAX_FALLBACK_CONTEXT_BYTES.saturating_sub(packed_bytes);
+        if remaining_budget < 256 {
+            break;
+        }
+        let (path_str, line_range) = parse_context_hint(&hint);
+        let Some(full) = resolve_safe_workspace_file(&req.workspace, path_str) else {
+            continue;
+        };
+        if seen.contains(&(full.clone(), line_range)) {
+            continue;
+        }
+        let per_file_cap = if is_explicit {
+            remaining_budget
+        } else {
+            MAX_AUTO_FILE_BYTES.min(remaining_budget)
+        };
+        let Ok(bytes) = read_file(&full, MAX_FALLBACK_CONTEXT_BYTES.max(per_file_cap)) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let (excerpt, truncated) = slice_utf8_with_line_numbers(text, line_range, per_file_cap);
+        if excerpt.is_empty() {
+            continue;
+        }
+        let display_rel = canon_ws
+            .as_deref()
+            .and_then(|ws| full.strip_prefix(ws).ok())
+            .unwrap_or(&full)
+            .display()
+            .to_string();
+        let header = match line_range {
+            Some((s, e)) => format!("\n\n### Context File: {display_rel}:{s}-{e}\n```\n"),
+            None => format!("\n\n### Context File: {display_rel}\n```\n"),
+        };
+        let footer = if truncated {
+            format!("```\n[truncated to {per_file_cap} bytes]")
+        } else {
+            "```".to_owned()
+        };
+        let chunk_len = header.len() + excerpt.len() + footer.len();
+        if out.len() + context_section.len() + chunk_len > TASK_INPUT_BYTES {
+            break;
+        }
+        context_section.push_str(&header);
+        context_section.push_str(&excerpt);
+        if !excerpt.ends_with('\n') {
+            context_section.push('\n');
+        }
+        context_section.push_str(&footer);
+        packed_files += 1;
+        packed_bytes += excerpt.len();
+        seen.push((full, line_range));
+    }
+
+    let mut included_tree = false;
+    if packed_files == 0
+        && let Some(tree) = collect_shallow_workspace_tree(&req.workspace)
+    {
+        let block = format!(
+            "\n\n## Workspace Root Listing (shallow)\nWorkspace: `{}`\n```\n{tree}\n```",
+            req.workspace.display()
+        );
+        if out.len() + block.len() <= TASK_INPUT_BYTES {
+            out.push_str(&block);
+            packed_bytes += tree.len();
+            included_tree = true;
+        }
+    } else if !context_section.is_empty() {
+        out.push_str("\n\n## Pre-packed Local Context");
+        out.push_str(&context_section);
+    }
+
+    PrepackedContextSummary {
+        prompt: out,
+        packed_files,
+        packed_bytes,
+        included_tree,
     }
 }
 
@@ -871,5 +1233,84 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
         assert_eq!(parsed["status"], "completed");
         assert_eq!(parsed["exit_code"], 0);
+    }
+
+    #[test]
+    fn build_fallback_ask_prompt_auto_packs_referenced_files_and_skips_sensitive_and_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn alpha() -> i32 {
+    42
+}
+",
+        )
+        .unwrap();
+        fs::write(root.join(".env"), "API_KEY=secret
+").unwrap();
+
+        let req = CdpApplyRequest {
+            prompt: "Inspect `src/lib.rs:1-3`, check `.env`, and ignore `../outside.txt`.".into(),
+            constraints: vec!["Read-only verification".into()],
+            acceptance_criteria: vec!["Cite exact return value".into()],
+            acceptance_commands: Vec::new(),
+            workspace: root.to_path_buf(),
+            context_files: Vec::new(),
+            account: Some(1),
+            cdp_port: 9222,
+            tab_url: None,
+            web_model_candidates: Vec::new(),
+            timeout_sec: 120,
+            delete_chat_after: false,
+            keep_tab: false,
+            format: OutputFormat::Json,
+            selectors_path: None,
+            report_path: None,
+        };
+
+        let packed = build_fallback_ask_prompt(&req, &[]);
+        assert_eq!(packed.packed_files, 1);
+        assert!(!packed.included_tree);
+        assert!(packed.prompt.contains("src/lib.rs:1-3"));
+        assert!(packed.prompt.contains("pub fn alpha() -> i32"));
+        assert!(!packed.prompt.contains("API_KEY=secret"));
+        assert!(packed.prompt.contains("## Constraints"));
+        assert!(packed.prompt.contains("## Acceptance Criteria"));
+    }
+
+    #[test]
+    fn build_fallback_ask_prompt_includes_shallow_tree_when_no_files_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("README.md"), "# Demo
+").unwrap();
+
+        let req = CdpApplyRequest {
+            prompt: "Summarize the project layout".into(),
+            constraints: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            acceptance_commands: Vec::new(),
+            workspace: root.to_path_buf(),
+            context_files: Vec::new(),
+            account: Some(1),
+            cdp_port: 9222,
+            tab_url: None,
+            web_model_candidates: Vec::new(),
+            timeout_sec: 120,
+            delete_chat_after: false,
+            keep_tab: false,
+            format: OutputFormat::Json,
+            selectors_path: None,
+            report_path: None,
+        };
+
+        let packed = build_fallback_ask_prompt(&req, &[]);
+        assert_eq!(packed.packed_files, 0);
+        assert!(packed.included_tree);
+        assert!(packed.prompt.contains("docs/"));
+        assert!(packed.prompt.contains("README.md"));
     }
 }

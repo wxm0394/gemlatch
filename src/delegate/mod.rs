@@ -898,6 +898,7 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let delete_chat_after = opts.delete_chat_after && !opts.continue_chat;
     let cleanup_cdp_port = opts.cdp_port;
     let fallback_is_read_only = opts.template.is_some_and(TaskTemplate::is_read_only);
+    let fallback_explicit_hints = opts.context_files.clone();
     let fallback_request = opts
         .fallback_account
         .filter(|_| !opts.continue_chat && opts.managed.is_none())
@@ -906,7 +907,13 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 .workspace
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let context_files = cdp_apply::resolve_context_paths(&workspace, &opts.context_files);
+            let context_files = cdp_apply::collect_fallback_context_files(
+                &workspace,
+                &opts.context_files,
+                &opts.prompt,
+                &opts.constraints,
+                &opts.acceptance_criteria,
+            );
             cdp_apply::CdpApplyRequest {
                 prompt: opts.prompt.clone(),
                 constraints: opts.constraints.clone(),
@@ -962,13 +969,17 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             {
                 let acct = req.account.unwrap_or(1);
                 if fallback_is_read_only {
+                    let packed = cdp_apply::build_fallback_ask_prompt(&req, &fallback_explicit_hints);
                     eprintln!(
-                        "[GemLatch] Primary account failed/timed out with 0 MCP calls (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP read-only ask...",
-                        report.exit_code
+                        "[GemLatch] Primary account failed/timed out with 0 MCP calls (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP read-only ask (pre-packed files={}, bytes={}, tree={})...",
+                        report.exit_code,
+                        packed.packed_files,
+                        packed.packed_bytes,
+                        packed.included_tree
                     );
                     return Box::pin(run_ask(AskOptions {
-                        prompt: req.prompt,
-                        context_files: req.context_files,
+                        prompt: packed.prompt,
+                        context_files: Vec::new(),
                         account: req.account,
                         cdp_port: req.cdp_port,
                         tab_url: None,
@@ -1023,12 +1034,16 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             {
                 let acct = req.account.unwrap_or(1);
                 if fallback_is_read_only {
+                    let packed = cdp_apply::build_fallback_ask_prompt(&req, &fallback_explicit_hints);
                     eprintln!(
-                        "[GemLatch] Primary account rate-limited; falling back to secondary account /u/{acct}/ pure-CDP read-only ask..."
+                        "[GemLatch] Primary account rate-limited; falling back to secondary account /u/{acct}/ pure-CDP read-only ask (pre-packed files={}, bytes={}, tree={})...",
+                        packed.packed_files,
+                        packed.packed_bytes,
+                        packed.included_tree
                     );
                     return Box::pin(run_ask(AskOptions {
-                        prompt: req.prompt,
-                        context_files: req.context_files,
+                        prompt: packed.prompt,
+                        context_files: Vec::new(),
                         account: req.account,
                         cdp_port: req.cdp_port,
                         tab_url: None,
