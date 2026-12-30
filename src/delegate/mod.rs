@@ -893,6 +893,91 @@ async fn execute_with_model_failover(
     Ok(last_report.expect("at least one candidate ran"))
 }
 
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PrimaryBreakerState {
+    pub consecutive_blank_stalls: u32,
+    pub last_stall_unix: u64,
+    pub open_until_unix: u64,
+    pub last_reason: String,
+}
+
+fn parse_breaker_threshold_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(2, |v| v.clamp(1, 10))
+}
+
+fn parse_breaker_cooldown_sec_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300)
+}
+
+fn primary_breaker_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home).join(".gemlatch").join(".runtime");
+        if std::fs::create_dir_all(&base).is_ok() {
+            return base.join("primary_breaker.json");
+        }
+    }
+    std::env::temp_dir().join("gemlatch-primary-breaker.json")
+}
+
+fn load_primary_breaker_state(path: &std::path::Path) -> PrimaryBreakerState {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PrimaryBreakerState::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return PrimaryBreakerState::default();
+    };
+    PrimaryBreakerState {
+        consecutive_blank_stalls: val["consecutive_blank_stalls"].as_u64().unwrap_or(0) as u32,
+        last_stall_unix: val["last_stall_unix"].as_u64().unwrap_or(0),
+        open_until_unix: val["open_until_unix"].as_u64().unwrap_or(0),
+        last_reason: val["last_reason"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn save_primary_breaker_state(path: &std::path::Path, state: &PrimaryBreakerState) {
+    let payload = json!({
+        "consecutive_blank_stalls": state.consecutive_blank_stalls,
+        "last_stall_unix": state.last_stall_unix,
+        "open_until_unix": state.open_until_unix,
+        "last_reason": state.last_reason,
+    });
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, payload.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn breaker_should_skip_primary(state: &PrimaryBreakerState, now_unix: u64) -> bool {
+    state.open_until_unix > now_unix
+}
+
+fn breaker_record_stall(
+    state: &PrimaryBreakerState,
+    now_unix: u64,
+    threshold: u32,
+    cooldown_sec: u64,
+    reason: &str,
+) -> PrimaryBreakerState {
+    let count = state.consecutive_blank_stalls.saturating_add(1);
+    let open_until_unix = if cooldown_sec > 0 && count >= threshold {
+        now_unix.saturating_add(cooldown_sec)
+    } else {
+        state.open_until_unix
+    };
+    PrimaryBreakerState {
+        consecutive_blank_stalls: count,
+        last_stall_unix: now_unix,
+        open_until_unix,
+        last_reason: reason.to_string(),
+    }
+}
+
+fn breaker_record_success() -> PrimaryBreakerState {
+    PrimaryBreakerState::default()
+}
+
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let run_started = std::time::Instant::now();
     let work_deadline = watchdog::compute_work_deadline(run_started, watchdog::parse_total_budget_sec());
@@ -950,6 +1035,62 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         emit_report(&cached, format, max_stdout_bytes);
         return cached.exit_code;
     }
+    let breaker_path = primary_breaker_path();
+    let breaker_threshold =
+        parse_breaker_threshold_from(std::env::var("GEMLATCH_PRIMARY_BREAKER_THRESHOLD").ok().as_deref());
+    let breaker_cooldown_sec = parse_breaker_cooldown_sec_from(
+        std::env::var("GEMLATCH_PRIMARY_BREAKER_COOLDOWN_SEC").ok().as_deref(),
+    );
+    let now_unix = crate::runtime_state::unix_now();
+    let breaker_state = load_primary_breaker_state(&breaker_path);
+    if breaker_cooldown_sec > 0
+        && breaker_should_skip_primary(&breaker_state, now_unix)
+        && let Some(mut req) = fallback_request.clone()
+    {
+        if let Some(wd) = work_deadline {
+            let remaining = wd.saturating_duration_since(std::time::Instant::now()).as_secs();
+            req.timeout_sec = req.timeout_sec.min(remaining.max(30));
+        }
+        let acct = req.account.unwrap_or(1);
+        watchdog::emit_phase_event(
+            "breaker_skip",
+            Some(acct),
+            None,
+            run_started.elapsed().as_millis() as u64,
+            Some(&format!(
+                "open_until={},stalls={},reason={}",
+                breaker_state.open_until_unix,
+                breaker_state.consecutive_blank_stalls,
+                breaker_state.last_reason
+            )),
+        );
+        eprintln!(
+            "[GemLatch] Primary account /u/0/ circuit breaker open until {} (stalls={}); routing directly to /u/{acct}/...",
+            breaker_state.open_until_unix, breaker_state.consecutive_blank_stalls
+        );
+        if fallback_is_read_only {
+            return Box::pin(run_ask(AskOptions {
+                prompt: req.prompt,
+                context_files: req.context_files,
+                account: req.account,
+                cdp_port: req.cdp_port,
+                tab_url: None,
+                web_model_candidates: Vec::new(),
+                timeout_sec: req.timeout_sec,
+                delete_chat_after: req.delete_chat_after,
+                keep_tab: false,
+                format: req.format,
+                selectors_path: req.selectors_path,
+                apply: false,
+                workspace: None,
+                acceptance_commands: Vec::new(),
+                report_path: req.report_path,
+            }))
+            .await;
+        }
+        return Box::pin(cdp_apply::run_cdp_apply_flow(req)).await;
+    }
+
     let result = if opts.managed.is_some() {
         Box::pin(worker::run_managed(opts)).await
     } else {
@@ -959,6 +1100,24 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         Ok(Some(report)) => {
             let primary_zero_work_failure = report.exit_code == EXIT_TIMED_OUT
                 || (report.exit_code == EXIT_FAILED && report.mcp_tool_calls == 0);
+            if primary_zero_work_failure {
+                let next_state = breaker_record_stall(
+                    &breaker_state,
+                    crate::runtime_state::unix_now(),
+                    breaker_threshold,
+                    breaker_cooldown_sec,
+                    if report.exit_code == EXIT_TIMED_OUT {
+                        "timed_out_zero_mcp"
+                    } else {
+                        "failed_zero_mcp"
+                    },
+                );
+                save_primary_breaker_state(&breaker_path, &next_state);
+            } else if report.exit_code == EXIT_COMPLETED || report.mcp_tool_calls > 0 {
+                if breaker_state.consecutive_blank_stalls > 0 || breaker_state.open_until_unix > 0 {
+                    save_primary_breaker_state(&breaker_path, &breaker_record_success());
+                }
+            }
             if primary_zero_work_failure
                 && let Some(mut req) = fallback_request
             {
@@ -1049,6 +1208,16 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         }
         Ok(None) => EXIT_COMPLETED,
         Err(err) => {
+            if matches!(err.kind, DelegateErrorKind::RateLimited) {
+                let next_state = breaker_record_stall(
+                    &breaker_state,
+                    crate::runtime_state::unix_now(),
+                    breaker_threshold,
+                    breaker_cooldown_sec,
+                    "rate_limited",
+                );
+                save_primary_breaker_state(&breaker_path, &next_state);
+            }
             if matches!(err.kind, DelegateErrorKind::RateLimited)
                 && let Some(mut req) = fallback_request
             {
@@ -1110,5 +1279,39 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             }
             err.kind.exit_code()
         }
+    }
+}
+
+#[cfg(test)]
+mod breaker_tests {
+    use super::{
+        PrimaryBreakerState, breaker_record_stall, breaker_record_success,
+        breaker_should_skip_primary, parse_breaker_cooldown_sec_from,
+        parse_breaker_threshold_from,
+    };
+
+    #[test]
+    fn primary_breaker_opens_after_threshold_and_resets_on_success() {
+        assert_eq!(parse_breaker_threshold_from(None), 2);
+        assert_eq!(parse_breaker_threshold_from(Some("0")), 1);
+        assert_eq!(parse_breaker_cooldown_sec_from(None), 300);
+        assert_eq!(parse_breaker_cooldown_sec_from(Some("0")), 0);
+
+        let s0 = PrimaryBreakerState::default();
+        assert!(!breaker_should_skip_primary(&s0, 1000));
+
+        let s1 = breaker_record_stall(&s0, 1000, 2, 300, "blank_stall");
+        assert_eq!(s1.consecutive_blank_stalls, 1);
+        assert!(!breaker_should_skip_primary(&s1, 1001));
+
+        let s2 = breaker_record_stall(&s1, 1010, 2, 300, "blank_stall");
+        assert_eq!(s2.consecutive_blank_stalls, 2);
+        assert_eq!(s2.open_until_unix, 1310);
+        assert!(breaker_should_skip_primary(&s2, 1200));
+        assert!(!breaker_should_skip_primary(&s2, 1310));
+
+        let reset = breaker_record_success();
+        assert_eq!(reset.consecutive_blank_stalls, 0);
+        assert_eq!(reset.open_until_unix, 0);
     }
 }
