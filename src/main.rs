@@ -276,6 +276,7 @@ async fn main() {
                 apply: args.apply,
                 workspace: args.workspace,
                 acceptance_commands: args.acceptance_commands,
+                report_path: None,
             }))
             .await;
             std::process::exit(code);

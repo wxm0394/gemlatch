@@ -50,6 +50,7 @@ pub struct AskOptions {
     pub apply: bool,
     pub workspace: Option<PathBuf>,
     pub acceptance_commands: Vec<String>,
+    pub report_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -232,28 +233,33 @@ pub async fn run_ask(opts: AskOptions) -> i32 {
             keep_tab: opts.keep_tab,
             format: opts.format,
             selectors_path: opts.selectors_path,
+            report_path: opts.report_path,
         })
         .await;
     }
     match execute_ask(&opts).await {
         Ok(res) => {
+            let mut body = json!({
+                "ok": true,
+                "status": "completed",
+                "exit_code": EXIT_COMPLETED,
+                "exit_reason": "completed",
+                "account": res.account,
+                "chat_url": res.chat_url,
+                "web_model": res.web_model,
+                "elapsed_ms": res.elapsed_ms,
+                "chat_deleted": res.chat_deleted,
+                "summary": res.reply,
+                "reply": res.reply,
+            });
+            if let Some(saved) =
+                super::cdp_apply::persist_fallback_report(opts.report_path.as_deref(), &body)
+            {
+                body["report_path"] = json!(saved);
+            }
             match opts.format {
                 OutputFormat::Markdown => println!("{}", res.reply),
-                OutputFormat::Json => {
-                    println!(
-                        "{}",
-                        json!({
-                            "ok": true,
-                            "exit_code": EXIT_COMPLETED,
-                            "account": res.account,
-                            "chat_url": res.chat_url,
-                            "web_model": res.web_model,
-                            "elapsed_ms": res.elapsed_ms,
-                            "chat_deleted": res.chat_deleted,
-                            "reply": res.reply,
-                        })
-                    );
-                }
+                OutputFormat::Json => println!("{body}"),
             }
             EXIT_COMPLETED
         }
@@ -266,17 +272,22 @@ pub async fn run_ask(opts: AskOptions) -> i32 {
         }
         Err(AskFailure::TimedOut { message, chat_url }) => {
             eprintln!("gemlatch ask: {message}");
+            let mut body = json!({
+                "ok": false,
+                "status": "timed_out",
+                "exit_code": EXIT_TIMED_OUT,
+                "exit_reason": "timed_out",
+                "reason": "timed_out",
+                "error": message,
+                "chat_url": chat_url,
+            });
+            if let Some(saved) =
+                super::cdp_apply::persist_fallback_report(opts.report_path.as_deref(), &body)
+            {
+                body["report_path"] = json!(saved);
+            }
             if opts.format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "exit_code": EXIT_TIMED_OUT,
-                        "reason": "timed_out",
-                        "error": message,
-                        "chat_url": chat_url,
-                    })
-                );
+                println!("{body}");
             }
             EXIT_TIMED_OUT
         }
