@@ -1275,6 +1275,7 @@ impl DelegatePage<'_> {
             current_url,
             web_meta,
             validated_attachments,
+            started,
             ..
         } = self;
         let ready_timeout = resolve_ready_timeout();
@@ -1449,14 +1450,17 @@ impl DelegatePage<'_> {
             && opts.mention.as_deref().is_some_and(|m| !m.trim().is_empty())
             && !is_specific_gemini_chat_url(current_url)
         {
+            let warmup_started = Instant::now();
+            let work_deadline = compute_work_deadline(*started, parse_total_budget_sec());
+            if let Some(warmup_cap) = cap_warmup_duration(warmup_started, work_deadline) {
             eprintln!(
-                "[GemLatch] Warming up blank new chat before @mention (GEMLATCH_WARMUP_NEW_CHAT=1)..."
+                "[GemLatch] Warming up blank new chat before @mention (GEMLATCH_WARMUP_NEW_CHAT=1, cap={}s)...",
+                warmup_cap.as_secs()
             );
             send_prompt(cdp, selectors, None, "Reply with OK.")
                 .await
                 .map_err(StartError::from_dom)?;
-            let warmup_started = Instant::now();
-            let warmup_deadline = warmup_started + Duration::from_secs(35);
+            let warmup_deadline = warmup_started + warmup_cap;
             let mut stopped_once = false;
             let mut settled_probe: Option<PageProbe> = None;
             while Instant::now() < warmup_deadline {
@@ -1501,8 +1505,14 @@ impl DelegatePage<'_> {
                 );
             } else {
                 eprintln!(
-                    "[GemLatch] Warm-up did not settle within 35s (url={}); continuing with @mention...",
+                    "[GemLatch] Warm-up did not settle within {}s (url={}); continuing with @mention...",
+                    warmup_cap.as_secs(),
                     current_url
+                );
+            }
+            } else {
+                eprintln!(
+                    "[GemLatch] Skipping blank new-chat warm-up due to low remaining total budget."
                 );
             }
         }
@@ -2043,6 +2053,40 @@ impl StuckStreamMonitor {
     }
 }
 
+pub(super) const CLEANUP_RESERVE_SECS: u64 = 15;
+pub(super) const MIN_WARMUP_BUDGET_SECS: u64 = 20;
+pub(super) const DEFAULT_WARMUP_MAX_SECS: u64 = 35;
+
+pub(super) fn parse_total_budget_sec_from(raw: Option<&str>) -> Option<u64> {
+    let secs = raw.and_then(|v| v.trim().parse::<u64>().ok())?;
+    if secs == 0 {
+        return None;
+    }
+    Some(secs.max(45))
+}
+
+pub(super) fn parse_total_budget_sec() -> Option<u64> {
+    parse_total_budget_sec_from(std::env::var("GEMLATCH_TOTAL_BUDGET_SEC").ok().as_deref())
+}
+
+pub(super) fn compute_work_deadline(started: Instant, total_budget_sec: Option<u64>) -> Option<Instant> {
+    total_budget_sec.map(|s| started + Duration::from_secs(s.saturating_sub(CLEANUP_RESERVE_SECS)))
+}
+
+pub(super) fn cap_warmup_duration(warmup_started: Instant, work_deadline: Option<Instant>) -> Option<Duration> {
+    match work_deadline {
+        Some(wd) => {
+            let remaining = wd.saturating_duration_since(warmup_started);
+            if remaining < Duration::from_secs(MIN_WARMUP_BUDGET_SECS) {
+                None
+            } else {
+                Some(remaining.min(Duration::from_secs(DEFAULT_WARMUP_MAX_SECS)))
+            }
+        }
+        None => Some(Duration::from_secs(DEFAULT_WARMUP_MAX_SECS)),
+    }
+}
+
 pub(super) async fn close_leaked_tab_if_safe(cdp_port: u16, target_id: &str) {
     let Ok(targets) = list_targets(cdp_port, Duration::from_secs(2)).await else {
         return;
@@ -2227,8 +2271,12 @@ async fn watchdog_loop(
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
     let mut connecting_stall = ConnectingStallTracker::from_env();
+    let work_deadline = compute_work_deadline(page.started, parse_total_budget_sec());
     let mut last_envelope: Option<TaskEnvelope> = None;
-    let mut round_deadline = deadline.execution;
+    let mut round_deadline = match work_deadline {
+        Some(wd) => deadline.execution.min(wd),
+        None => deadline.execution,
+    };
     let mut consecutive_auto_allows: u32 = 0;
     let mut stuck_monitor = StuckStreamMonitor::new(parse_stuck_reload_sec(), 2);
     let mut blank_chat_stall = BlankNewChatStallTracker::new(parse_blank_chat_stall_sec());
@@ -2456,7 +2504,10 @@ async fn watchdog_loop(
             env.task.acceptance_commands.len(),
         );
         last_envelope = Some(env);
-        round_deadline = effective_deadline;
+        round_deadline = match work_deadline {
+            Some(wd) => effective_deadline.min(wd),
+            None => effective_deadline,
+        };
         if now >= round_deadline {
             return Ok(finish_timeout(
                 &page,
@@ -4010,6 +4061,28 @@ mod tests {
             ..blank_probe.clone()
         };
         assert!(!tracker.observe(t0 + Duration::from_secs(130), &connecting_probe, Some(&zero_hb)));
+    }
+
+    #[test]
+    fn total_budget_caps_warmup_and_work_deadline() {
+        let start = Instant::now();
+        assert_eq!(super::parse_total_budget_sec_from(None), None);
+        assert_eq!(super::parse_total_budget_sec_from(Some("0")), None);
+        assert_eq!(super::parse_total_budget_sec_from(Some("bad")), None);
+        assert_eq!(super::parse_total_budget_sec_from(Some("10")), Some(45));
+        assert_eq!(super::parse_total_budget_sec_from(Some("240")), Some(240));
+
+        let wd = super::compute_work_deadline(start, Some(240)).unwrap();
+        assert_eq!(wd.duration_since(start), Duration::from_secs(225));
+        assert_eq!(super::cap_warmup_duration(start, Some(wd)), Some(Duration::from_secs(35)));
+        assert_eq!(
+            super::cap_warmup_duration(start + Duration::from_secs(200), Some(wd)),
+            Some(Duration::from_secs(25))
+        );
+        assert_eq!(
+            super::cap_warmup_duration(start + Duration::from_secs(210), Some(wd)),
+            None
+        );
     }
 
     #[test]

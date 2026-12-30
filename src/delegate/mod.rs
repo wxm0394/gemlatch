@@ -894,6 +894,8 @@ async fn execute_with_model_failover(
 }
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
+    let run_started = std::time::Instant::now();
+    let work_deadline = watchdog::compute_work_deadline(run_started, watchdog::parse_total_budget_sec());
     let format = opts.format;
     let delete_chat_after = opts.delete_chat_after && !opts.continue_chat;
     let cleanup_cdp_port = opts.cdp_port;
@@ -958,8 +960,19 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             let primary_zero_work_failure = report.exit_code == EXIT_TIMED_OUT
                 || (report.exit_code == EXIT_FAILED && report.mcp_tool_calls == 0);
             if primary_zero_work_failure
-                && let Some(req) = fallback_request
+                && let Some(mut req) = fallback_request
             {
+                if let Some(wd) = work_deadline {
+                    let remaining = wd.saturating_duration_since(std::time::Instant::now()).as_secs();
+                    if remaining < 30 {
+                        eprintln!(
+                            "[GemLatch] Remaining total budget ({remaining}s) is too low for secondary fallback; exiting cleanly."
+                        );
+                        emit_report(&report, format, max_stdout_bytes);
+                        return report.exit_code;
+                    }
+                    req.timeout_sec = req.timeout_sec.min(remaining);
+                }
                 let acct = req.account.unwrap_or(1);
                 if fallback_is_read_only {
                     eprintln!(
@@ -1019,8 +1032,23 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         Ok(None) => EXIT_COMPLETED,
         Err(err) => {
             if matches!(err.kind, DelegateErrorKind::RateLimited)
-                && let Some(req) = fallback_request
+                && let Some(mut req) = fallback_request
             {
+                if let Some(wd) = work_deadline {
+                    let remaining = wd.saturating_duration_since(std::time::Instant::now()).as_secs();
+                    if remaining < 30 {
+                        eprintln!(
+                            "[GemLatch] Remaining total budget ({remaining}s) is too low for secondary fallback after rate limit; exiting cleanly."
+                        );
+                        eprintln!("gemlatch delegate: {}", err.message);
+                        if format == OutputFormat::Json {
+                            let detail = emit_error_json(&err);
+                            println!("{detail}");
+                        }
+                        return err.kind.exit_code();
+                    }
+                    req.timeout_sec = req.timeout_sec.min(remaining);
+                }
                 let acct = req.account.unwrap_or(1);
                 if fallback_is_read_only {
                     eprintln!(

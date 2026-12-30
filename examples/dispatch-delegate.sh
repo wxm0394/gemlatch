@@ -2,6 +2,20 @@
 # Single-turn dispatch helper for `gemlatch delegate` on Linux / macOS.
 set -euo pipefail
 
+# Default total run budget (seconds) so delegate closes leaked tabs and writes JSON
+# before an outer tool runner sends SIGKILL. Set to 0 to disable.
+export GEMLATCH_TOTAL_BUDGET_SEC="${GEMLATCH_TOTAL_BUDGET_SEC:-240}"
+
+CHILD_PID=""
+forward_signal() {
+  if [[ -n "$CHILD_PID" ]]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  exit 143
+}
+trap forward_signal INT TERM
+
 TASK_FILE=""
 TASK_TEXT=""
 TARGET_DIR="$(pwd)"
@@ -437,11 +451,21 @@ PY
 fi
 
 run_once() {
-  local err_file rc=0
+  local err_file out_file rc=0 run_cmd=()
   err_file="$(mktemp)" || return $?
-  LAST_STDOUT="$("${CMD[@]}" 2>"$err_file")" || rc=$?
+  out_file="$(mktemp)" || { rm -f "$err_file"; return 1; }
+  run_cmd=("${CMD[@]}")
+  if [[ "$DETACH" -eq 0 && "${GEMLATCH_TOTAL_BUDGET_SEC:-0}" =~ ^[0-9]+$ && "${GEMLATCH_TOTAL_BUDGET_SEC:-0}" -gt 0 ]] && command -v timeout >/dev/null 2>&1; then
+    local wrap_timeout=$(( GEMLATCH_TOTAL_BUDGET_SEC + 15 ))
+    run_cmd=(timeout --signal=TERM --kill-after=10 "$wrap_timeout" "${CMD[@]}")
+  fi
+  "${run_cmd[@]}" >"$out_file" 2>"$err_file" &
+  CHILD_PID=$!
+  wait "$CHILD_PID" || rc=$?
+  CHILD_PID=""
+  LAST_STDOUT="$(cat "$out_file")"
   LAST_STDERR="$(cat "$err_file")"
-  rm -f "$err_file"
+  rm -f "$out_file" "$err_file"
   return "$rc"
 }
 
