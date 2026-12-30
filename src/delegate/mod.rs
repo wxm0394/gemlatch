@@ -897,6 +897,7 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
     let delete_chat_after = opts.delete_chat_after && !opts.continue_chat;
     let cleanup_cdp_port = opts.cdp_port;
+    let fallback_is_read_only = opts.template.is_some_and(TaskTemplate::is_read_only);
     let fallback_request = opts
         .fallback_account
         .filter(|_| !opts.continue_chat && opts.managed.is_none())
@@ -953,12 +954,37 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     };
     match result {
         Ok(Some(report)) => {
-            if report.exit_code == EXIT_TIMED_OUT
+            let primary_zero_work_failure = report.exit_code == EXIT_TIMED_OUT
+                || (report.exit_code == EXIT_FAILED && report.mcp_tool_calls == 0);
+            if primary_zero_work_failure
                 && let Some(req) = fallback_request
             {
                 let acct = req.account.unwrap_or(1);
+                if fallback_is_read_only {
+                    eprintln!(
+                        "[GemLatch] Primary account failed/timed out with 0 MCP calls (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP read-only ask...",
+                        report.exit_code
+                    );
+                    return Box::pin(run_ask(AskOptions {
+                        prompt: req.prompt,
+                        context_files: req.context_files,
+                        account: req.account,
+                        cdp_port: req.cdp_port,
+                        tab_url: None,
+                        web_model_candidates: Vec::new(),
+                        timeout_sec: req.timeout_sec,
+                        delete_chat_after: req.delete_chat_after,
+                        keep_tab: false,
+                        format: req.format,
+                        selectors_path: req.selectors_path,
+                        apply: false,
+                        workspace: None,
+                        acceptance_commands: Vec::new(),
+                    }))
+                    .await;
+                }
                 eprintln!(
-                    "[GemLatch] Primary account timed out (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP apply mode...",
+                    "[GemLatch] Primary account failed/timed out with 0 MCP calls (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP apply mode...",
                     report.exit_code
                 );
                 return Box::pin(cdp_apply::run_cdp_apply_flow(req)).await;
@@ -994,6 +1020,28 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 && let Some(req) = fallback_request
             {
                 let acct = req.account.unwrap_or(1);
+                if fallback_is_read_only {
+                    eprintln!(
+                        "[GemLatch] Primary account rate-limited; falling back to secondary account /u/{acct}/ pure-CDP read-only ask..."
+                    );
+                    return Box::pin(run_ask(AskOptions {
+                        prompt: req.prompt,
+                        context_files: req.context_files,
+                        account: req.account,
+                        cdp_port: req.cdp_port,
+                        tab_url: None,
+                        web_model_candidates: Vec::new(),
+                        timeout_sec: req.timeout_sec,
+                        delete_chat_after: req.delete_chat_after,
+                        keep_tab: false,
+                        format: req.format,
+                        selectors_path: req.selectors_path,
+                        apply: false,
+                        workspace: None,
+                        acceptance_commands: Vec::new(),
+                    }))
+                    .await;
+                }
                 eprintln!(
                     "[GemLatch] Primary account rate-limited; falling back to secondary account /u/{acct}/ pure-CDP apply mode..."
                 );
