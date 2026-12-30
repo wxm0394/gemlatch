@@ -5,6 +5,7 @@ set -euo pipefail
 # Default total run budget (seconds) so delegate closes leaked tabs and writes JSON
 # before an outer tool runner sends SIGKILL. Set to 0 to disable.
 export GEMLATCH_TOTAL_BUDGET_SEC="${GEMLATCH_TOTAL_BUDGET_SEC:-240}"
+export GEMLATCH_EVENTS_JSONL="${GEMLATCH_EVENTS_JSONL:-1}"
 
 CHILD_PID=""
 forward_signal() {

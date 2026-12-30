@@ -1453,6 +1453,13 @@ impl DelegatePage<'_> {
             let warmup_started = Instant::now();
             let work_deadline = compute_work_deadline(*started, parse_total_budget_sec());
             if let Some(warmup_cap) = cap_warmup_duration(warmup_started, work_deadline) {
+            emit_phase_event(
+                "warmup_started",
+                Some(0),
+                Some(current_url.as_str()),
+                started.elapsed().as_millis() as u64,
+                Some(&format!("cap={}s", warmup_cap.as_secs())),
+            );
             eprintln!(
                 "[GemLatch] Warming up blank new chat before @mention (GEMLATCH_WARMUP_NEW_CHAT=1, cap={}s)...",
                 warmup_cap.as_secs()
@@ -1499,11 +1506,25 @@ impl DelegatePage<'_> {
                     fingerprint: p.last_reply_fingerprint,
                     last_len: p.last_reply_len,
                 };
+                emit_phase_event(
+                    "warmup_settled",
+                    Some(0),
+                    Some(current_url.as_str()),
+                    started.elapsed().as_millis() as u64,
+                    None,
+                );
                 eprintln!(
                     "[GemLatch] Warm-up created chat session ({}); proceeding with @mention task trigger...",
                     current_url
                 );
             } else {
+                emit_phase_event(
+                    "warmup_timeout",
+                    Some(0),
+                    Some(current_url.as_str()),
+                    started.elapsed().as_millis() as u64,
+                    Some(&format!("cap={}s", warmup_cap.as_secs())),
+                );
                 eprintln!(
                     "[GemLatch] Warm-up did not settle within {}s (url={}); continuing with @mention...",
                     warmup_cap.as_secs(),
@@ -1511,6 +1532,13 @@ impl DelegatePage<'_> {
                 );
             }
             } else {
+                emit_phase_event(
+                    "warmup_skipped_budget",
+                    Some(0),
+                    Some(current_url.as_str()),
+                    started.elapsed().as_millis() as u64,
+                    None,
+                );
                 eprintln!(
                     "[GemLatch] Skipping blank new-chat warm-up due to low remaining total budget."
                 );
@@ -2053,6 +2081,65 @@ impl StuckStreamMonitor {
     }
 }
 
+pub(super) fn phase_events_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub(super) fn format_phase_event_jsonl(
+    ts_ms: u128,
+    phase: &str,
+    account: Option<u32>,
+    url: Option<&str>,
+    elapsed_ms: u64,
+    detail: Option<&str>,
+) -> String {
+    json!({
+        "ts_ms": ts_ms,
+        "phase": phase,
+        "account": account,
+        "url": url,
+        "elapsed_ms": elapsed_ms,
+        "detail": detail,
+    })
+    .to_string()
+}
+
+pub(super) fn emit_phase_event(
+    phase: &str,
+    account: Option<u32>,
+    url: Option<&str>,
+    elapsed_ms: u64,
+    detail: Option<&str>,
+) {
+    let to_stderr =
+        phase_events_enabled_from(std::env::var("GEMLATCH_EVENTS_JSONL").ok().as_deref());
+    let events_path = std::env::var("GEMLATCH_EVENTS_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if !to_stderr && events_path.is_none() {
+        return;
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let line = format_phase_event_jsonl(ts_ms, phase, account, url, elapsed_ms, detail);
+    if to_stderr {
+        eprintln!("{line}");
+    }
+    if let Some(path) = events_path {
+        use std::io::Write;
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
 pub(super) const CLEANUP_RESERVE_SECS: u64 = 15;
 pub(super) const MIN_WARMUP_BUDGET_SECS: u64 = 20;
 pub(super) const DEFAULT_WARMUP_MAX_SECS: u64 = 35;
@@ -2094,6 +2181,7 @@ pub(super) async fn close_leaked_tab_if_safe(cdp_port: u16, target_id: &str) {
     let page_count = targets.iter().filter(|t| t.target_type == "page").count();
     if page_count >= 2 && targets.iter().any(|t| t.id == target_id) {
         let _ = close_tab(cdp_port, target_id, Duration::from_secs(2)).await;
+        emit_phase_event("tab_closed", None, None, 0, Some(target_id));
     }
 }
 
@@ -2280,6 +2368,8 @@ async fn watchdog_loop(
     let mut consecutive_auto_allows: u32 = 0;
     let mut stuck_monitor = StuckStreamMonitor::new(parse_stuck_reload_sec(), 2);
     let mut blank_chat_stall = BlankNewChatStallTracker::new(parse_blank_chat_stall_sec());
+    let mut last_mcp_event_calls: u64 = 0;
+    let mut last_mcp_event_at: Option<Instant> = None;
 
     loop {
         let iter_started = Instant::now();
@@ -2637,6 +2727,24 @@ async fn watchdog_loop(
                 }
             }
         }
+        if let Some(env) = envelope {
+            let calls = env.mcp_heartbeat.total_calls_for_task;
+            let should_emit = calls > 0
+                && (last_mcp_event_calls == 0
+                    || (calls != last_mcp_event_calls
+                        && last_mcp_event_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))));
+            if should_emit {
+                last_mcp_event_calls = calls;
+                last_mcp_event_at = Some(now);
+                emit_phase_event(
+                    "mcp_activity",
+                    Some(0),
+                    Some(probe.url.as_str()),
+                    page.started.elapsed().as_millis() as u64,
+                    Some(&format!("calls={calls}")),
+                );
+            }
+        }
         let stable = stability.observe(&probe, has_new_reply, heartbeat_active);
         let nonce = envelope.and_then(|env| env.task.nonce.as_deref());
         let marked =
@@ -2685,6 +2793,13 @@ async fn watchdog_loop(
                         }
                     }
                     let secs = blank_chat_stall.threshold_secs();
+                    emit_phase_event(
+                        "blank_stall_detected",
+                        Some(0),
+                        Some(probe.url.as_str()),
+                        page.started.elapsed().as_millis() as u64,
+                        Some(&format!("stalled={secs}s")),
+                    );
                     eprintln!(
                         "[GemLatch] Gemini Web stayed on blank new-chat page ({}) with generating=true, 0 replies, 0 MCP calls for {}s; stopping wedged turn and failing fast for retry...",
                         probe.url, secs
@@ -4061,6 +4176,27 @@ mod tests {
             ..blank_probe.clone()
         };
         assert!(!tracker.observe(t0 + Duration::from_secs(130), &connecting_probe, Some(&zero_hb)));
+    }
+
+    #[test]
+    fn phase_event_jsonl_serializes_expected_fields() {
+        assert!(!super::phase_events_enabled_from(None));
+        assert!(!super::phase_events_enabled_from(Some("0")));
+        assert!(super::phase_events_enabled_from(Some("1")));
+        assert!(super::phase_events_enabled_from(Some("TRUE")));
+        let line = super::format_phase_event_jsonl(
+            1767100123456,
+            "warmup_started",
+            Some(0),
+            Some("https://gemini.google.com/app?hl=en"),
+            1204,
+            Some("cap=35s"),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["phase"], "warmup_started");
+        assert_eq!(parsed["account"], 0);
+        assert_eq!(parsed["elapsed_ms"], 1204);
+        assert_eq!(parsed["detail"], "cap=35s");
     }
 
     #[test]

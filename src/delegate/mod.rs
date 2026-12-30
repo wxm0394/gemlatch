@@ -974,6 +974,17 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                     req.timeout_sec = req.timeout_sec.min(remaining);
                 }
                 let acct = req.account.unwrap_or(1);
+                watchdog::emit_phase_event(
+                    "fallback_started",
+                    Some(acct),
+                    report.chat_url.as_deref(),
+                    run_started.elapsed().as_millis() as u64,
+                    Some(&format!(
+                        "mode={},primary_exit={}",
+                        if fallback_is_read_only { "ask" } else { "apply" },
+                        report.exit_code
+                    )),
+                );
                 if fallback_is_read_only {
                     eprintln!(
                         "[GemLatch] Primary account failed/timed out with 0 MCP calls (exit_code={}); falling back to secondary account /u/{acct}/ pure-CDP read-only ask...",
@@ -1026,6 +1037,13 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                     }
                 }
             }
+            watchdog::emit_phase_event(
+                "completed",
+                Some(0),
+                report.chat_url.as_deref(),
+                run_started.elapsed().as_millis() as u64,
+                Some(&format!("exit_code={}", report.exit_code)),
+            );
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }
