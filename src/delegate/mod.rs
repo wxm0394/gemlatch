@@ -924,6 +924,7 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 keep_tab: false,
                 format,
                 selectors_path: opts.selectors_path.clone(),
+                report_path: opts.report_path.clone(),
             }
         });
     let minimum = if opts.detach { 112 } else { 40 };
@@ -980,6 +981,7 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                         apply: false,
                         workspace: None,
                         acceptance_commands: Vec::new(),
+                        report_path: req.report_path,
                     }))
                     .await;
                 }
@@ -1039,6 +1041,7 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                         apply: false,
                         workspace: None,
                         acceptance_commands: Vec::new(),
+                        report_path: req.report_path,
                     }))
                     .await;
                 }
