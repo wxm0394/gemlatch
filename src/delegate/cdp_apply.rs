@@ -79,6 +79,42 @@ pub struct CdpApplyRequest {
     pub keep_tab: bool,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+    pub report_path: Option<PathBuf>,
+}
+
+pub(super) fn persist_fallback_report(
+    report_path: Option<&Path>,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    let path = report_path?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "gemlatch: failed to create parent directory for --report-path '{}': {err}",
+            path.display()
+        );
+        return None;
+    }
+    match serde_json::to_string_pretty(payload) {
+        Ok(text) => {
+            if let Err(err) = fs::write(path, format!("{text}
+")) {
+                eprintln!(
+                    "gemlatch: failed to write --report-path '{}': {err}",
+                    path.display()
+                );
+                None
+            } else {
+                Some(path.display().to_string())
+            }
+        }
+        Err(err) => {
+            eprintln!("gemlatch: failed to serialize --report-path JSON: {err}");
+            None
+        }
+    }
 }
 
 pub fn parse_fallback_account(cli: Option<u32>, env_val: Option<&str>) -> Option<u32> {
@@ -557,6 +593,7 @@ pub async fn run_cdp_apply_flow(req: CdpApplyRequest) -> i32 {
         apply: false,
         workspace: None,
         acceptance_commands: Vec::new(),
+        report_path: None,
     };
 
     let ask_res = match execute_ask(&ask_opts).await {
@@ -570,18 +607,21 @@ pub async fn run_cdp_apply_flow(req: CdpApplyRequest) -> i32 {
         }
         Err(AskFailure::TimedOut { message, chat_url }) => {
             eprintln!("gemlatch cdp-apply: {message}");
+            let mut body = json!({
+                "ok": false,
+                "mode": "cdp_apply",
+                "status": "timed_out",
+                "exit_code": EXIT_TIMED_OUT,
+                "exit_reason": "timed_out",
+                "reason": "timed_out",
+                "error": message,
+                "chat_url": chat_url,
+            });
+            if let Some(saved) = persist_fallback_report(req.report_path.as_deref(), &body) {
+                body["report_path"] = json!(saved);
+            }
             if req.format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "mode": "cdp_apply",
-                        "exit_code": EXIT_TIMED_OUT,
-                        "reason": "timed_out",
-                        "error": message,
-                        "chat_url": chat_url,
-                    })
-                );
+                println!("{body}");
             }
             return EXIT_TIMED_OUT;
         }
@@ -591,19 +631,22 @@ pub async fn run_cdp_apply_flow(req: CdpApplyRequest) -> i32 {
         Ok(p) => p,
         Err(err) => {
             eprintln!("gemlatch cdp-apply: {err}");
+            let mut body = json!({
+                "ok": false,
+                "mode": "cdp_apply",
+                "status": "failed",
+                "exit_code": EXIT_FAILED,
+                "exit_reason": "failed",
+                "account": ask_res.account,
+                "chat_url": ask_res.chat_url,
+                "error": err,
+                "reply": ask_res.reply,
+            });
+            if let Some(saved) = persist_fallback_report(req.report_path.as_deref(), &body) {
+                body["report_path"] = json!(saved);
+            }
             if req.format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "mode": "cdp_apply",
-                        "exit_code": EXIT_FAILED,
-                        "account": ask_res.account,
-                        "chat_url": ask_res.chat_url,
-                        "error": err,
-                        "reply": ask_res.reply,
-                    })
-                );
+                println!("{body}");
             }
             return EXIT_FAILED;
         }
@@ -613,18 +656,21 @@ pub async fn run_cdp_apply_flow(req: CdpApplyRequest) -> i32 {
         Ok(o) => o,
         Err(err) => {
             eprintln!("gemlatch cdp-apply: {err}");
+            let mut body = json!({
+                "ok": false,
+                "mode": "cdp_apply",
+                "status": "failed",
+                "exit_code": EXIT_FAILED,
+                "exit_reason": "failed",
+                "account": ask_res.account,
+                "chat_url": ask_res.chat_url,
+                "error": err,
+            });
+            if let Some(saved) = persist_fallback_report(req.report_path.as_deref(), &body) {
+                body["report_path"] = json!(saved);
+            }
             if req.format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "mode": "cdp_apply",
-                        "exit_code": EXIT_FAILED,
-                        "account": ask_res.account,
-                        "chat_url": ask_res.chat_url,
-                        "error": err,
-                    })
-                );
+                println!("{body}");
             }
             return EXIT_FAILED;
         }
@@ -650,32 +696,55 @@ pub async fn run_cdp_apply_flow(req: CdpApplyRequest) -> i32 {
                 "gemlatch cdp-apply: local acceptance failed (rolled_back={rolled_back}): {}",
                 acc.blockers.join("; ")
             );
+            let mut body = json!({
+                "ok": false,
+                "mode": "cdp_apply",
+                "status": "failed",
+                "exit_code": EXIT_FAILED,
+                "exit_reason": "failed",
+                "account": ask_res.account,
+                "chat_url": ask_res.chat_url,
+                "web_model": ask_res.web_model,
+                "elapsed_ms": elapsed_ms,
+                "snapshot_id": outcome.snapshot_id,
+                "rolled_back": rolled_back,
+                "modified_files": outcome.modified_files,
+                "summary": outcome.summary,
+                "acceptance_passed": false,
+                "acceptance_summary": acceptance_summary,
+                "blockers": acc.blockers,
+            });
+            if let Some(saved) = persist_fallback_report(req.report_path.as_deref(), &body) {
+                body["report_path"] = json!(saved);
+            }
             if req.format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "mode": "cdp_apply",
-                        "exit_code": EXIT_FAILED,
-                        "account": ask_res.account,
-                        "chat_url": ask_res.chat_url,
-                        "web_model": ask_res.web_model,
-                        "elapsed_ms": elapsed_ms,
-                        "snapshot_id": outcome.snapshot_id,
-                        "rolled_back": rolled_back,
-                        "modified_files": outcome.modified_files,
-                        "summary": outcome.summary,
-                        "acceptance_passed": false,
-                        "acceptance_summary": acceptance_summary,
-                        "blockers": acc.blockers,
-                    })
-                );
+                println!("{body}");
             }
             return EXIT_FAILED;
         }
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    let mut body = json!({
+        "ok": true,
+        "mode": "cdp_apply",
+        "status": "completed",
+        "exit_code": EXIT_COMPLETED,
+        "exit_reason": "completed",
+        "account": ask_res.account,
+        "chat_url": ask_res.chat_url,
+        "web_model": ask_res.web_model,
+        "elapsed_ms": elapsed_ms,
+        "chat_deleted": ask_res.chat_deleted,
+        "snapshot_id": outcome.snapshot_id,
+        "modified_files": outcome.modified_files,
+        "summary": outcome.summary,
+        "acceptance_passed": acceptance_passed,
+        "acceptance_summary": acceptance_summary,
+    });
+    if let Some(saved) = persist_fallback_report(req.report_path.as_deref(), &body) {
+        body["report_path"] = json!(saved);
+    }
     match req.format {
         OutputFormat::Markdown => {
             println!("Applied {} file(s) via /u/{}/ pure-CDP mode.", outcome.modified_files.len(), ask_res.account);
@@ -693,24 +762,7 @@ pub async fn run_cdp_apply_flow(req: CdpApplyRequest) -> i32 {
             }
         }
         OutputFormat::Json => {
-            println!(
-                "{}",
-                json!({
-                    "ok": true,
-                    "mode": "cdp_apply",
-                    "exit_code": EXIT_COMPLETED,
-                    "account": ask_res.account,
-                    "chat_url": ask_res.chat_url,
-                    "web_model": ask_res.web_model,
-                    "elapsed_ms": elapsed_ms,
-                    "chat_deleted": ask_res.chat_deleted,
-                    "snapshot_id": outcome.snapshot_id,
-                    "modified_files": outcome.modified_files,
-                    "summary": outcome.summary,
-                    "acceptance_passed": acceptance_passed,
-                    "acceptance_summary": acceptance_summary,
-                })
-            );
+            println!("{body}");
         }
     }
     EXIT_COMPLETED
@@ -800,5 +852,24 @@ mod tests {
         assert_eq!(strip_line_range_suffix("src/main.rs:42"), "src/main.rs");
         assert_eq!(strip_line_range_suffix("src/main.rs"), "src/main.rs");
         assert_eq!(strip_line_range_suffix("C:\\repo\\a.rs"), "C:\\repo\\a.rs");
+    }
+
+    #[test]
+    fn persist_fallback_report_writes_structured_json_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report_file = dir.path().join("nested/report.json");
+        let payload = json!({
+            "ok": true,
+            "status": "completed",
+            "exit_code": 0,
+            "summary": "applied",
+        });
+        let saved = persist_fallback_report(Some(&report_file), &payload)
+            .expect("report path should be saved");
+        assert!(saved.ends_with("report.json"));
+        let raw = fs::read_to_string(&report_file).expect("report file readable");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed["status"], "completed");
+        assert_eq!(parsed["exit_code"], 0);
     }
 }
