@@ -1444,6 +1444,69 @@ impl DelegatePage<'_> {
                 .map_err(StartError::Delegate)?;
         }
 
+        if warmup_new_chat_from_env()
+            && !skip_mention
+            && opts.mention.as_deref().is_some_and(|m| !m.trim().is_empty())
+            && !is_specific_gemini_chat_url(current_url)
+        {
+            eprintln!(
+                "[GemLatch] Warming up blank new chat before @mention (GEMLATCH_WARMUP_NEW_CHAT=1)..."
+            );
+            send_prompt(cdp, selectors, None, "Reply with OK.")
+                .await
+                .map_err(StartError::from_dom)?;
+            let warmup_started = Instant::now();
+            let warmup_deadline = warmup_started + Duration::from_secs(35);
+            let mut stopped_once = false;
+            let mut settled_probe: Option<PageProbe> = None;
+            while Instant::now() < warmup_deadline {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let probe = probe_unblocked_page(cdp, selectors)
+                    .await
+                    .map_err(StartError::from_dom)?;
+                if is_specific_gemini_chat_url(&probe.url) {
+                    *current_url = probe.url.clone();
+                    if !probe.generating && probe.input_ready {
+                        settled_probe = Some(probe);
+                        break;
+                    }
+                    if !stopped_once && warmup_started.elapsed() >= Duration::from_secs(20) {
+                        stopped_once = true;
+                        if let Ok(stopped) = click_stop_and_wait_idle(
+                            cdp,
+                            selectors,
+                            current_url,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        {
+                            if is_specific_gemini_chat_url(&stopped.url) {
+                                *current_url = stopped.url.clone();
+                            }
+                            settled_probe = Some(stopped);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = settled_probe {
+                baseline = ReplyBaseline {
+                    replies: p.reply_count,
+                    fingerprint: p.last_reply_fingerprint,
+                    last_len: p.last_reply_len,
+                };
+                eprintln!(
+                    "[GemLatch] Warm-up created chat session ({}); proceeding with @mention task trigger...",
+                    current_url
+                );
+            } else {
+                eprintln!(
+                    "[GemLatch] Warm-up did not settle within 35s (url={}); continuing with @mention...",
+                    current_url
+                );
+            }
+        }
+
         if !validated_attachments.is_empty() {
             attach_files(cdp, selectors, validated_attachments)
                 .await
@@ -1576,6 +1639,17 @@ impl From<&PageProbe> for ReplyBaseline {
             last_len: probe.last_reply_len,
         }
     }
+}
+
+fn warmup_new_chat_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn warmup_new_chat_from_env() -> bool {
+    warmup_new_chat_enabled(std::env::var("GEMLATCH_WARMUP_NEW_CHAT").ok().as_deref())
 }
 
 #[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
@@ -3378,7 +3452,7 @@ mod tests {
         TaskStatus, auto_allow_readonly_enabled, classify_fallback_reply, desktop_notify_disabled,
         interactive_ready_required_streak, local_acceptance_enabled, looks_like_gemini_web_error,
         looks_like_mcp_disconnected, looks_like_tool_call_limit, nudge_prompt_for_reply,
-        resolve_local_acceptance_cwd, should_run_acceptance_locally,
+        resolve_local_acceptance_cwd, should_run_acceptance_locally, warmup_new_chat_enabled,
     };
 
     #[test]
@@ -3936,5 +4010,16 @@ mod tests {
             ..blank_probe.clone()
         };
         assert!(!tracker.observe(t0 + Duration::from_secs(130), &connecting_probe, Some(&zero_hb)));
+    }
+
+    #[test]
+    fn warmup_new_chat_env_flag_is_fail_closed() {
+        assert!(!warmup_new_chat_enabled(None));
+        assert!(!warmup_new_chat_enabled(Some("")));
+        assert!(!warmup_new_chat_enabled(Some("0")));
+        assert!(!warmup_new_chat_enabled(Some("false")));
+        assert!(warmup_new_chat_enabled(Some("1")));
+        assert!(warmup_new_chat_enabled(Some("true")));
+        assert!(warmup_new_chat_enabled(Some("YES")));
     }
 }
